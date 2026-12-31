@@ -39,10 +39,14 @@ fn main() -> ExitCode {
         Command::Submit(args) => client::submit(args),
         Command::Status => client::status(),
         Command::Internal {
-            command: InternalCommand::McpServer { socket, token },
+            command: InternalCommand::McpServer { socket, mode },
         } => {
+            let Some(token) = std::env::var("AWRAP_TOKEN").ok().filter(|t| !t.is_empty()) else {
+                eprintln!("awrap mcp-server: AWRAP_TOKEN is not set");
+                return ExitCode::from(2);
+            };
             let cwd = std::env::current_dir().unwrap_or_default();
-            let server = mcp_server::McpServer::new(socket, token, cwd);
+            let server = mcp_server::McpServer::new(socket, token, mode, cwd);
             let stdin = std::io::stdin().lock();
             let stdout = std::io::stdout().lock();
             match server.serve(stdin, stdout) {

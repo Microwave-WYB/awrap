@@ -48,12 +48,13 @@ pub enum Command {
 
 #[derive(Debug, Subcommand)]
 pub enum InternalCommand {
-    /// Serve the `submit` and `budget_status` MCP tools over stdio.
+    /// Serve the `submit` and `budget_status` MCP tools over stdio. The token
+    /// is read from `AWRAP_TOKEN`.
     McpServer {
         #[arg(long)]
         socket: PathBuf,
-        #[arg(long)]
-        token: String,
+        #[arg(long, value_enum)]
+        mode: ModeKind,
     },
 }
 
@@ -86,8 +87,9 @@ pub struct RunArgs {
     /// Patch mode only: edit a temporary git worktree (default) or the tree in place.
     #[arg(long, value_enum)]
     pub isolate: Option<IsolateKind>,
-    /// Acceptance gate, `cmd` or `name=cmd`. Repeatable; runs in order.
-    #[arg(long = "gate", value_name = "CMD")]
+    /// Acceptance gate: a name and a shell command run with `sh -c`.
+    /// Repeatable; gates run in order.
+    #[arg(long = "gate", num_args = 2, value_names = ["NAME", "CMD"])]
     pub gates: Vec<String>,
     /// Timeout for each gate (default 60s).
     #[arg(long, value_parser = parse_duration, value_name = "DUR")]
@@ -188,6 +190,7 @@ pub struct SpecBudget {
     pub max_attempts: Option<NonZeroU32>,
 }
 
+/// A gate in a spec: a plain shell command, or `{ name, cmd, timeout }`.
 #[derive(Debug, Deserialize)]
 #[serde(untagged)]
 pub enum SpecGate {
@@ -268,22 +271,6 @@ pub fn parse_markdown(text: &str) -> Result<Spec, String> {
     Ok(spec)
 }
 
-/// Split `name=cmd` into its parts. A command without a valid name prefix
-/// gets `None` as its name.
-fn split_gate(raw: &str) -> (Option<&str>, &str) {
-    if let Some((name, command)) = raw.split_once('=') {
-        let valid = !name.is_empty()
-            && name.chars().next().is_some_and(|c| c.is_ascii_alphabetic())
-            && name
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.');
-        if valid {
-            return (Some(name), command);
-        }
-    }
-    (None, raw)
-}
-
 fn build_gates(
     raw: Vec<(Option<String>, String, Option<Duration>)>,
     default_timeout: Duration,
@@ -291,6 +278,12 @@ fn build_gates(
     let mut gates: Vec<GateSpec> = Vec::with_capacity(raw.len());
     for (index, (name, command, timeout)) in raw.into_iter().enumerate() {
         let name = name.unwrap_or_else(|| format!("gate-{}", index + 1));
+        if name.trim().is_empty() {
+            return Err(ConfigError::Invalid(format!(
+                "gate {} has an empty name",
+                index + 1
+            )));
+        }
         if command.trim().is_empty() {
             return Err(ConfigError::Invalid(format!(
                 "gate `{name}` has an empty command"
@@ -325,33 +318,44 @@ fn read_prompt_file(path: &Path) -> Result<String, ConfigError> {
 
 /// Merge CLI flags over a spec and validate the result.
 ///
-/// `env_fixture_script` is the value of `AWRAP_FIXTURE_SCRIPT`, passed in so
-/// resolution stays independent of the process environment.
+/// When the CLI picks a harness or mode, spec fields that only apply to a
+/// different harness or mode are ignored. `env_fixture_script` is the value
+/// of `AWRAP_FIXTURE_SCRIPT`, passed in so resolution stays independent of
+/// the process environment.
 pub fn resolve(
     args: RunArgs,
     spec: Spec,
     env_fixture_script: Option<PathBuf>,
 ) -> Result<ValidatedConfig, ConfigError> {
-    let harness_cmd = args.harness_cmd.or(spec.harness_cmd);
-    let fixture_script = args.fixture_script.or(spec.fixture_script);
     let kind = match args.harness.or(spec.harness) {
         Some(kind) => kind,
-        None if harness_cmd.is_some() => HarnessKind::Cmd,
-        None if fixture_script.is_some() => HarnessKind::Fixture,
+        None if args.harness_cmd.is_some() || spec.harness_cmd.is_some() => HarnessKind::Cmd,
+        None if args.fixture_script.is_some() || spec.fixture_script.is_some() => {
+            HarnessKind::Fixture
+        }
         None => {
             return Err(ConfigError::Invalid(
                 "no harness given (use --harness fixture|pi|agy|cmd)".into(),
             ));
         }
     };
+    let cli_overrides_harness = args.harness.is_some();
+    let spec_cmd = spec
+        .harness_cmd
+        .filter(|_| !cli_overrides_harness || kind == HarnessKind::Cmd);
+    let spec_fixture = spec
+        .fixture_script
+        .filter(|_| !cli_overrides_harness || kind == HarnessKind::Fixture);
+    let harness_cmd = args.harness_cmd.or(spec_cmd);
+    let fixture_script = args.fixture_script.or(spec_fixture);
     if harness_cmd.is_some() && kind != HarnessKind::Cmd {
         return Err(ConfigError::Invalid(
-            "--harness-cmd requires --harness cmd".into(),
+            "harness_cmd requires harness cmd".into(),
         ));
     }
     if fixture_script.is_some() && kind != HarnessKind::Fixture {
         return Err(ConfigError::Invalid(
-            "--fixture-script requires --harness fixture".into(),
+            "fixture_script requires harness fixture".into(),
         ));
     }
     let harness = match kind {
@@ -378,8 +382,12 @@ pub fn resolve(
         }
     };
 
-    let isolate = args.isolate.or(spec.isolate);
-    let mode = match args.mode.or(spec.mode).unwrap_or(ModeKind::Content) {
+    let mode_kind = args.mode.or(spec.mode).unwrap_or(ModeKind::Content);
+    let spec_isolate = spec
+        .isolate
+        .filter(|_| args.mode.is_none() || mode_kind == ModeKind::Patch);
+    let isolate = args.isolate.or(spec_isolate);
+    let mode = match mode_kind {
         ModeKind::Content => {
             if isolate.is_some() {
                 return Err(ConfigError::Invalid(
@@ -426,20 +434,14 @@ pub fn resolve(
         spec.gates
             .into_iter()
             .map(|gate| match gate {
-                SpecGate::Command(cmd) => {
-                    let (name, command) = split_gate(&cmd);
-                    (name.map(str::to_string), command.to_string(), None)
-                }
+                SpecGate::Command(command) => (None, command, None),
                 SpecGate::Detailed(entry) => (entry.name, entry.cmd, entry.timeout.map(|d| d.0)),
             })
             .collect()
     } else {
         args.gates
-            .iter()
-            .map(|raw| {
-                let (name, command) = split_gate(raw);
-                (name.map(str::to_string), command.to_string(), None)
-            })
+            .chunks_exact(2)
+            .map(|pair| (Some(pair[0].clone()), pair[1].clone(), None))
             .collect()
     };
     let gates = build_gates(raw_gates, gate_timeout)?;
@@ -536,7 +538,7 @@ gates:
   - name: schema
     cmd: "jq -e . \"$AWRAP_CANDIDATE\""
     timeout: 10s
-  - "lint=make lint"
+  - "CI=true make lint"
 output:
   path: out.json
   trace: trace.json
@@ -563,8 +565,8 @@ prompt: |
         assert_eq!(config.gates.len(), 2);
         assert_eq!(config.gates[0].name, "schema");
         assert_eq!(config.gates[0].timeout, Duration::from_secs(10));
-        assert_eq!(config.gates[1].name, "lint");
-        assert_eq!(config.gates[1].command, "make lint");
+        assert_eq!(config.gates[1].name, "gate-2");
+        assert_eq!(config.gates[1].command, "CI=true make lint");
         assert_eq!(config.gates[1].timeout, Duration::from_secs(20));
         assert_eq!(config.output, OutputTarget::File("out.json".into()));
         assert_eq!(config.trace, Some(PathBuf::from("trace.json")));
@@ -638,7 +640,8 @@ max_attempts = 2
             "--mode",
             "content",
             "--gate",
-            "check=true",
+            "check",
+            "true",
             "--max-attempts",
             "7",
             "--soft-timeout",
@@ -648,32 +651,7 @@ max_attempts = 2
             "--prompt",
             "override",
         ]);
-        // The spec sets `isolate: none`; content mode from the CLI must reject it.
-        let err = resolve(args, spec, None).unwrap_err();
-        assert!(err.to_string().contains("--isolate"));
-
-        let mut spec = parse_yaml(YAML_SPEC).unwrap();
-        spec.isolate = None;
-        let args = run_args(&[
-            "--harness",
-            "fixture",
-            "--fixture-script",
-            "replay.sh",
-            "--model",
-            "other/model",
-            "--mode",
-            "content",
-            "--gate",
-            "check=true",
-            "--max-attempts",
-            "7",
-            "--soft-timeout",
-            "1s",
-            "--out",
-            "-",
-            "--prompt",
-            "override",
-        ]);
+        // The spec's `isolate: none` belongs to patch mode and is ignored.
         let config = resolve(args, spec, None).unwrap();
         assert_eq!(
             config.harness,
@@ -686,11 +664,27 @@ max_attempts = 2
         assert_eq!(config.mode, DeliveryMode::Content);
         assert_eq!(config.gates.len(), 1);
         assert_eq!(config.gates[0].name, "check");
+        assert_eq!(config.gates[0].command, "true");
         assert_eq!(config.budget.max_attempts().get(), 7);
         assert_eq!(config.budget.soft_timeout(), Some(Duration::from_secs(1)));
         assert_eq!(config.budget.hard_timeout(), Duration::from_secs(300));
         assert_eq!(config.output, OutputTarget::Stdout);
         assert_eq!(config.prompt, "override");
+    }
+
+    #[test]
+    fn cli_harness_ignores_spec_fields_of_other_harnesses() {
+        let spec = parse_yaml("harness: cmd\nharness_cmd: [agent]\nprompt: x\n").unwrap();
+        let config = resolve(run_args(&["--harness", "pi"]), spec, None).unwrap();
+        assert_eq!(config.harness, HarnessConfig::Pi);
+
+        let spec = parse_yaml("fixture_script: f.sh\nprompt: x\n").unwrap();
+        let config = resolve(run_args(&["--harness", "agy"]), spec, None).unwrap();
+        assert_eq!(config.harness, HarnessConfig::Agy);
+
+        // A spec that contradicts itself is still an error.
+        let spec = parse_yaml("harness: pi\nharness_cmd: [agent]\nprompt: x\n").unwrap();
+        assert!(resolve(RunArgs::default(), spec, None).is_err());
     }
 
     #[test]
@@ -707,13 +701,25 @@ max_attempts = 2
         args.hard_timeout = Some(Duration::from_secs(10));
         assert!(resolve(args, Spec::default(), None).is_err());
 
-        let mut args = base();
-        args.gates = vec!["a=true".into(), "a=false".into()];
+        let args = run_args(&[
+            "--harness",
+            "pi",
+            "--prompt",
+            "x",
+            "--gate",
+            "a",
+            "true",
+            "--gate",
+            "a",
+            "false",
+        ]);
         assert!(resolve(args, Spec::default(), None).is_err());
 
-        let mut args = base();
-        args.gates = vec!["empty=".into()];
+        let args = run_args(&["--harness", "pi", "--prompt", "x", "--gate", "a", " "]);
         assert!(resolve(args, Spec::default(), None).is_err());
+        let args = run_args(&["--harness", "pi", "--prompt", "x", "--gate", "", "true"]);
+        assert!(resolve(args, Spec::default(), None).is_err());
+        assert!(Cli::try_parse_from(["awrap", "run", "--gate", "only-one"]).is_err());
 
         let args = run_args(&["--prompt", "x"]);
         assert!(resolve(args, Spec::default(), None).is_err());
@@ -736,11 +742,34 @@ max_attempts = 2
     }
 
     #[test]
-    fn gate_name_parsing() {
-        assert_eq!(split_gate("unit=cargo test"), (Some("unit"), "cargo test"));
-        assert_eq!(split_gate("test \"$A\" = b"), (None, "test \"$A\" = b"));
-        assert_eq!(split_gate("=x"), (None, "=x"));
-        assert_eq!(split_gate("1a=x"), (None, "1a=x"));
+    fn gate_commands_are_kept_whole() {
+        let args = run_args(&[
+            "--harness",
+            "pi",
+            "--prompt",
+            "x",
+            "--gate",
+            "test",
+            "CI=true true",
+            "--gate",
+            "unit",
+            "RUST_LOG=debug cargo test",
+        ]);
+        let config = resolve(args, Spec::default(), None).unwrap();
+        assert_eq!(config.gates[0].name, "test");
+        assert_eq!(config.gates[0].command, "CI=true true");
+        assert_eq!(config.gates[1].name, "unit");
+        assert_eq!(config.gates[1].command, "RUST_LOG=debug cargo test");
+
+        let spec = parse_yaml(
+            "harness: pi\nprompt: x\ngates: [\"CI=true true\", \"RUST_LOG=debug cargo test\"]\n",
+        )
+        .unwrap();
+        let config = resolve(RunArgs::default(), spec, None).unwrap();
+        assert_eq!(config.gates[0].name, "gate-1");
+        assert_eq!(config.gates[0].command, "CI=true true");
+        assert_eq!(config.gates[1].name, "gate-2");
+        assert_eq!(config.gates[1].command, "RUST_LOG=debug cargo test");
     }
 
     #[test]
@@ -769,8 +798,8 @@ max_attempts = 2
                 "mcp-server",
                 "--socket",
                 "s",
-                "--token",
-                "t"
+                "--mode",
+                "patch"
             ])
             .is_ok()
         );

@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use serde::Serialize;
 
-use crate::config::Budget;
+use crate::config::{Budget, DeliveryMode};
 use crate::gate::GateResult;
 use crate::protocol::{BudgetStatus, Rejection, Response, RunPhase, Submission};
 
@@ -22,7 +22,7 @@ pub type ConnId = u64;
 pub enum Sig {
     Int,
     Term,
-    Kill,
+    Hup,
 }
 
 /// Why a run ended. Ordered by fact priority: an accepted submission wins
@@ -49,8 +49,8 @@ impl StopCause {
             StopCause::AttemptsExhausted => 3,
             StopCause::NoSubmission { .. } => 4,
             StopCause::HardTimeout => 124,
+            StopCause::Signal { signal: Sig::Hup } => 129,
             StopCause::Signal { signal: Sig::Int } => 130,
-            StopCause::Signal { signal: Sig::Kill } => 137,
             StopCause::Signal { signal: Sig::Term } => 143,
         }
     }
@@ -166,16 +166,18 @@ enum Phase {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct State {
-    mode: &'static str,
+    mode: DeliveryMode,
     budget: Budget,
     phase: Phase,
     harness: HarnessState,
     attempts: Vec<AttemptRecord>,
     submissions: u32,
+    /// Whether any reply so far told the agent the soft budget was used up.
+    soft_budget_announced: bool,
 }
 
 impl State {
-    pub fn new(mode: &'static str, budget: Budget) -> Self {
+    pub fn new(mode: DeliveryMode, budget: Budget) -> Self {
         Self {
             mode,
             budget,
@@ -183,6 +185,7 @@ impl State {
             harness: HarnessState::Running,
             attempts: Vec::new(),
             submissions: 0,
+            soft_budget_announced: false,
         }
     }
 
@@ -208,16 +211,34 @@ impl State {
             .saturating_sub(self.attempts_used())
     }
 
-    /// Past the soft timeout, or at most one attempt left.
+    /// Past the soft timeout, or the last attempt was rejected and at most
+    /// one attempt is left.
     pub fn soft_budget_reached(&self, elapsed: Duration) -> bool {
-        self.budget.soft_timeout().is_some_and(|s| elapsed >= s) || self.attempts_remaining() <= 1
+        let last_rejected = self.attempts.last().is_some_and(|a| !a.accepted);
+        self.budget.soft_timeout().is_some_and(|s| elapsed >= s)
+            || (last_rejected && self.attempts_remaining() <= 1)
+    }
+
+    /// Whether the soft budget was reached during the run, for the trace. An
+    /// accepted run is judged at the moment of acceptance.
+    pub fn final_soft_budget_reached(&self, end: Duration) -> bool {
+        if self.soft_budget_announced {
+            return true;
+        }
+        match self.attempts.last() {
+            Some(attempt) if attempt.accepted => self
+                .budget
+                .soft_timeout()
+                .is_some_and(|s| Duration::from_millis(attempt.elapsed_ms) >= s),
+            _ => self.soft_budget_reached(end),
+        }
     }
 
     pub fn budget_status(&self, elapsed: Duration) -> BudgetStatus {
         let ms = |d: Duration| u64::try_from(d.as_millis()).unwrap_or(u64::MAX);
         let soft = self.budget.soft_timeout();
         BudgetStatus {
-            mode: self.mode.to_string(),
+            mode: self.mode.name().to_string(),
             phase: match self.phase {
                 Phase::Working => RunPhase::Working,
                 Phase::Checking { .. } => RunPhase::Checking,
@@ -264,7 +285,9 @@ pub fn transition(mut state: State, event: Event) -> (State, Vec<Effect>) {
 
         (phase, Event::Status { conn, elapsed }) => {
             state.phase = phase;
-            let response = Response::Status(state.budget_status(elapsed));
+            let status = state.budget_status(elapsed);
+            state.soft_budget_announced |= status.soft_budget_reached;
+            let response = Response::Status(status);
             (state, vec![Effect::Reply { conn, response }])
         }
 
@@ -362,6 +385,8 @@ pub fn transition(mut state: State, event: Event) -> (State, Vec<Effect>) {
                     }
                     Some(gate) => {
                         let attempts_remaining = state.attempts_remaining();
+                        let soft_budget_reached = state.soft_budget_reached(elapsed);
+                        state.soft_budget_announced |= soft_budget_reached;
                         let effects = vec![Effect::Reply {
                             conn,
                             response: Response::Rejected(Rejection {
@@ -369,9 +394,9 @@ pub fn transition(mut state: State, event: Event) -> (State, Vec<Effect>) {
                                 gate: gate.name,
                                 exit_code: gate.exit_code,
                                 timed_out: gate.timed_out,
-                                stderr: gate.output,
+                                output: gate.output,
                                 attempts_remaining,
-                                soft_budget_reached: state.soft_budget_reached(elapsed),
+                                soft_budget_reached,
                             }),
                         }];
                         if attempts_remaining == 0 {
@@ -450,7 +475,12 @@ pub fn transition(mut state: State, event: Event) -> (State, Vec<Effect>) {
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
+    use crate::config::Isolation;
     use std::num::NonZeroU32;
+
+    const PATCH: DeliveryMode = DeliveryMode::Patch {
+        isolation: Isolation::Worktree,
+    };
 
     fn budget(max: u32, soft: Option<u64>) -> Budget {
         Budget::new(
@@ -530,12 +560,15 @@ mod tests {
         assert_eq!(StopCause::HardTimeout.exit_code(), 124);
         assert_eq!(StopCause::Signal { signal: Sig::Int }.exit_code(), 130);
         assert_eq!(StopCause::Signal { signal: Sig::Term }.exit_code(), 143);
-        assert_eq!(StopCause::Signal { signal: Sig::Kill }.exit_code(), 137);
+        assert_eq!(StopCause::Signal { signal: Sig::Hup }.exit_code(), 129);
     }
 
     #[test]
     fn submit_starts_check() {
-        let (state, effects) = transition(State::new("content", budget(3, None)), submit(7));
+        let (state, effects) = transition(
+            State::new(DeliveryMode::Content, budget(3, None)),
+            submit(7),
+        );
         assert_eq!(
             effects,
             vec![Effect::Check {
@@ -553,7 +586,7 @@ mod tests {
     #[test]
     fn accepted_then_harness_exit_stops_accepted() {
         let (state, effects) = run(
-            State::new("content", budget(3, None)),
+            State::new(DeliveryMode::Content, budget(3, None)),
             vec![submit(1), checked(1, 1, vec![gate("a", Some(0))], 1)],
         );
         assert!(effects.contains(&Effect::Reply {
@@ -583,7 +616,7 @@ mod tests {
             Event::AcceptGraceExpired,
         ] {
             let (_, effects) = run(
-                State::new("content", budget(3, None)),
+                State::new(DeliveryMode::Content, budget(3, None)),
                 vec![submit(1), checked(1, 1, vec![], 1), late],
             );
             assert_eq!(
@@ -599,7 +632,7 @@ mod tests {
     #[test]
     fn rejection_then_retry_then_accept() {
         let (state, effects) = run(
-            State::new("content", budget(3, None)),
+            State::new(DeliveryMode::Content, budget(3, None)),
             vec![
                 submit(1),
                 checked(1, 1, vec![gate("a", Some(0)), gate("b", Some(2))], 1),
@@ -635,7 +668,7 @@ mod tests {
     #[test]
     fn attempts_exhausted() {
         let (_, effects) = run(
-            State::new("content", budget(2, None)),
+            State::new(DeliveryMode::Content, budget(2, None)),
             vec![
                 submit(1),
                 checked(1, 1, vec![gate("a", Some(1))], 1),
@@ -660,7 +693,7 @@ mod tests {
     #[test]
     fn harness_exit_without_submission() {
         let (_, effects) = transition(
-            State::new("content", budget(3, None)),
+            State::new(DeliveryMode::Content, budget(3, None)),
             Event::HarnessExited { code: Some(0) },
         );
         assert_eq!(
@@ -674,7 +707,7 @@ mod tests {
     #[test]
     fn harness_exit_during_check_waits_for_result() {
         let (state, effects) = run(
-            State::new("content", budget(3, None)),
+            State::new(DeliveryMode::Content, budget(3, None)),
             vec![submit(1), Event::HarnessExited { code: Some(0) }],
         );
         assert!(stops(&effects).is_empty());
@@ -698,7 +731,7 @@ mod tests {
     #[test]
     fn invalid_submission_uses_no_attempt() {
         let (state, effects) = run(
-            State::new("content", budget(3, None)),
+            State::new(DeliveryMode::Content, budget(3, None)),
             vec![
                 submit(1),
                 Event::Checked {
@@ -721,7 +754,7 @@ mod tests {
     #[test]
     fn concurrent_submit_is_refused() {
         let (state, effects) = run(
-            State::new("content", budget(3, None)),
+            State::new(DeliveryMode::Content, budget(3, None)),
             vec![submit(1), submit(2)],
         );
         assert!(matches!(
@@ -740,13 +773,16 @@ mod tests {
 
     #[test]
     fn timeout_and_signal_before_acceptance() {
-        let (_, effects) = transition(State::new("content", budget(3, None)), Event::HardTimeout);
+        let (_, effects) = transition(
+            State::new(DeliveryMode::Content, budget(3, None)),
+            Event::HardTimeout,
+        );
         assert_eq!(
             stops(&effects),
             vec![Termination::Failed(Failure::HardTimeout)]
         );
         let (_, effects) = run(
-            State::new("content", budget(3, None)),
+            State::new(DeliveryMode::Content, budget(3, None)),
             vec![submit(1), Event::Signal(Sig::Int)],
         );
         assert_eq!(
@@ -757,7 +793,10 @@ mod tests {
 
     #[test]
     fn stopped_state_closes_clients() {
-        let (state, _) = transition(State::new("content", budget(3, None)), Event::HardTimeout);
+        let (state, _) = transition(
+            State::new(DeliveryMode::Content, budget(3, None)),
+            Event::HardTimeout,
+        );
         let (_, effects) = run(
             state,
             vec![
@@ -781,7 +820,7 @@ mod tests {
 
     #[test]
     fn soft_budget_by_time_and_attempts() {
-        let state = State::new("content", budget(5, Some(10)));
+        let state = State::new(DeliveryMode::Content, budget(5, Some(10)));
         assert!(!state.soft_budget_reached(Duration::from_secs(9)));
         assert!(state.soft_budget_reached(Duration::from_secs(10)));
         let (state, effects) = run(
@@ -799,8 +838,9 @@ mod tests {
         assert_eq!(status.soft_remaining_ms, Some(0));
         assert_eq!(status.hard_remaining_ms, 89_000);
 
-        let state = State::new("content", budget(2, None));
+        let state = State::new(DeliveryMode::Content, budget(2, None));
         assert!(!state.soft_budget_reached(Duration::ZERO));
+        assert!(!state.final_soft_budget_reached(Duration::ZERO));
         let (state, _) = run(
             state,
             vec![submit(1), checked(1, 1, vec![gate("a", Some(1))], 1)],
@@ -809,9 +849,58 @@ mod tests {
     }
 
     #[test]
+    fn acceptance_does_not_mark_soft_budget() {
+        // Rejected once, accepted on attempt 2 of 3 long before the soft timeout.
+        let (state, effects) = run(
+            State::new(DeliveryMode::Content, budget(3, Some(10))),
+            vec![
+                submit(1),
+                checked(1, 1, vec![gate("a", Some(1))], 0),
+                submit(2),
+                checked(2, 2, vec![gate("a", Some(0))], 0),
+            ],
+        );
+        assert!(effects.iter().all(|e| !matches!(
+            e,
+            Effect::Reply { response: Response::Rejected(r), .. } if r.soft_budget_reached
+        )));
+        assert!(!state.soft_budget_reached(Duration::from_secs(1)));
+        assert!(!state.final_soft_budget_reached(Duration::from_secs(1)));
+        // Judged at acceptance, not at the end of the run.
+        assert!(!state.final_soft_budget_reached(Duration::from_secs(60)));
+    }
+
+    #[test]
+    fn rejection_with_one_attempt_left_marks_soft_budget() {
+        let (state, effects) = run(
+            State::new(DeliveryMode::Content, budget(3, None)),
+            vec![
+                submit(1),
+                checked(1, 1, vec![gate("a", Some(1))], 0),
+                submit(2),
+                checked(2, 2, vec![gate("a", Some(1))], 0),
+                submit(3),
+                checked(3, 3, vec![gate("a", Some(0))], 0),
+            ],
+        );
+        let flags: Vec<bool> = effects
+            .iter()
+            .filter_map(|e| match e {
+                Effect::Reply {
+                    response: Response::Rejected(r),
+                    ..
+                } => Some(r.soft_budget_reached),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(flags, [false, true]);
+        assert!(state.final_soft_budget_reached(Duration::ZERO));
+    }
+
+    #[test]
     fn status_reports_phase() {
         let (state, effects) = run(
-            State::new("patch", budget(3, None)),
+            State::new(PATCH, budget(3, None)),
             vec![
                 submit(1),
                 Event::Status {

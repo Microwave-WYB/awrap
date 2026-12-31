@@ -74,6 +74,92 @@ pub async fn terminate_group(child: &mut Child, pgid: u32, grace: Duration) -> O
     }
 }
 
+/// Make awrap the reaper of orphaned descendants, so processes that left the
+/// harness process group (for example with `setsid`) are re-parented to awrap
+/// and can be found by [`reap_orphans`]. Linux only; a no-op elsewhere.
+#[cfg(target_os = "linux")]
+#[allow(unsafe_code)]
+pub fn become_subreaper() -> io::Result<()> {
+    let (on, unused): (libc::c_ulong, libc::c_ulong) = (1, 0);
+    // SAFETY: PR_SET_CHILD_SUBREAPER takes integer arguments only and
+    // reports failure through the return value and errno.
+    let rc = unsafe { libc::prctl(libc::PR_SET_CHILD_SUBREAPER, on, unused, unused, unused) };
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn become_subreaper() -> io::Result<()> {
+    Ok(())
+}
+
+/// Fields of `/proc/<pid>/stat` after the command name.
+struct ProcStat {
+    state: char,
+    ppid: u32,
+    pgid: u32,
+}
+
+fn read_stat(pid: u32) -> Option<ProcStat> {
+    let text = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let (_, rest) = text.rsplit_once(')')?;
+    let mut fields = rest.split_whitespace();
+    let state = fields.next()?.chars().next()?;
+    let ppid = fields.next()?.parse().ok()?;
+    let pgid = fields.next()?.parse().ok()?;
+    Some(ProcStat { state, ppid, pgid })
+}
+
+/// Live (non-zombie) children of this process with their process groups.
+fn live_children() -> Vec<(u32, u32)> {
+    let me = std::process::id();
+    let Ok(entries) = std::fs::read_dir("/proc") else {
+        return Vec::new();
+    };
+    entries
+        .filter_map(Result::ok)
+        .filter_map(|e| e.file_name().to_str()?.parse::<u32>().ok())
+        .filter(|pid| *pid != me)
+        .filter_map(|pid| read_stat(pid).map(|stat| (pid, stat)))
+        .filter(|(_, stat)| stat.ppid == me && stat.state != 'Z' && stat.state != 'X')
+        .map(|(pid, stat)| (pid, stat.pgid))
+        .collect()
+}
+
+/// Terminate every remaining child of awrap (orphaned descendants re-parented
+/// by [`become_subreaper`]): SIGTERM to each one's process group, poll for up
+/// to `grace`, then SIGKILL. Call after the harness and gates are reaped.
+pub async fn reap_orphans(grace: Duration) {
+    let own_group = read_stat(std::process::id()).map(|s| s.pgid);
+    let deadline = Instant::now() + grace;
+    let hard_stop = deadline + Duration::from_secs(1);
+    let mut terminated = std::collections::HashSet::new();
+    loop {
+        let children: Vec<(u32, u32)> = live_children()
+            .into_iter()
+            .filter(|(_, pgid)| Some(*pgid) != own_group && *pgid > 1)
+            .collect();
+        if children.is_empty() {
+            return;
+        }
+        let now = Instant::now();
+        if now >= hard_stop {
+            return;
+        }
+        for (_, pgid) in &children {
+            if now >= deadline {
+                let _ = signal_group(*pgid, libc::SIGKILL);
+            } else if terminated.insert(*pgid) {
+                let _ = signal_group(*pgid, libc::SIGTERM);
+            }
+        }
+        sleep(POLL_INTERVAL).await;
+    }
+}
+
 /// Exit code of a status, or 128 + signal number when killed by a signal.
 pub fn exit_code(status: ExitStatus) -> Option<i32> {
     use std::os::unix::process::ExitStatusExt;

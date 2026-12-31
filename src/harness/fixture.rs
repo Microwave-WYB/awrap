@@ -7,14 +7,14 @@
 use std::io::{self, Write};
 use std::path::Path;
 
-use super::{LaunchContext, LaunchPlan, base_env};
+use super::{LaunchContext, LaunchPlan, base_env, base_env_remove};
 
 pub fn plan(script: &Path, ctx: &LaunchContext<'_>) -> LaunchPlan {
     LaunchPlan {
         program: "sh".into(),
         args: vec![script.into()],
         env: base_env(ctx),
-        env_remove: Vec::new(),
+        env_remove: base_env_remove(),
         stdin: None,
         cwd: ctx.cwd.to_path_buf(),
     }

@@ -66,7 +66,8 @@ pub struct Rejection {
     pub gate: String,
     pub exit_code: Option<i32>,
     pub timed_out: bool,
-    pub stderr: String,
+    /// Truncated gate stderr, or stdout when stderr was empty.
+    pub output: String,
     pub attempts_remaining: u32,
     pub soft_budget_reached: bool,
 }
@@ -124,10 +125,10 @@ impl Response {
                     "REJECTED: attempt {} gate `{}` {status}. Attempts remaining: {}.",
                     r.attempt, r.gate, r.attempts_remaining
                 );
-                let stderr = r.stderr.trim_end();
-                if !stderr.is_empty() {
+                let output = r.output.trim_end();
+                if !output.is_empty() {
                     text.push_str("\n--- gate output ---\n");
-                    text.push_str(stderr);
+                    text.push_str(output);
                     text.push_str("\n--- end gate output ---");
                 }
                 if r.attempts_remaining == 0 {
@@ -277,7 +278,7 @@ mod tests {
             gate: "schema".into(),
             exit_code: Some(2),
             timed_out: false,
-            stderr: "missing field\n".into(),
+            output: "missing field\n".into(),
             attempts_remaining: 2,
             soft_budget_reached: false,
         };

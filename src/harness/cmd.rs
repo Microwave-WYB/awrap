@@ -1,14 +1,14 @@
 //! The generic command harness: any program that reads the prompt on stdin
 //! and submits with `awrap submit`.
 
-use super::{LaunchContext, LaunchPlan, base_env};
+use super::{LaunchContext, LaunchPlan, base_env, base_env_remove};
 
 pub fn plan(program: &str, args: &[String], ctx: &LaunchContext<'_>) -> LaunchPlan {
     LaunchPlan {
         program: program.into(),
         args: args.iter().map(Into::into).collect(),
         env: base_env(ctx),
-        env_remove: Vec::new(),
+        env_remove: base_env_remove(),
         stdin: Some(ctx.prompt.as_bytes().to_vec()),
         cwd: ctx.cwd.to_path_buf(),
     }

@@ -126,7 +126,11 @@ pub async fn run_gate(
         duration_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
         output,
     };
-    let spawned = tokio::process::Command::new("sh")
+    let mut command = tokio::process::Command::new("sh");
+    for key in crate::harness::GIT_REDIRECT_VARS {
+        command.env_remove(key);
+    }
+    let spawned = command
         .arg("-c")
         .arg(&gate.command)
         .current_dir(cwd)

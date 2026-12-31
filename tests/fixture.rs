@@ -146,14 +146,14 @@ printf '%s\n' \
   '{"jsonrpc":"2.0","method":"notifications/initialized"}' \
   '{"jsonrpc":"2.0","id":2,"method":"tools/list"}' \
   '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"submit","arguments":{"content":"hello from mcp\n"}}}' \
-  | "$AWRAP_BIN" internal mcp-server --socket "$AWRAP_SOCKET" --token "$AWRAP_TOKEN" > "$FIXTURE_OUT/mcp.log"
+  | "$AWRAP_BIN" internal mcp-server --socket "$AWRAP_SOCKET" --mode content > "$FIXTURE_OUT/mcp.log"
 grep -q ACCEPTED "$FIXTURE_OUT/mcp.log" || exit 8"#,
     );
     let log = scratch.path("fixture.log");
     let mut command = awrap(
         &scratch,
         &script,
-        &["--gate", "nonempty=test -s \"$AWRAP_CANDIDATE\""],
+        &["--gate", "nonempty", "test -s \"$AWRAP_CANDIDATE\""],
     );
     command.env("AWRAP_FIXTURE_LOG", &log);
     let outcome = run(command, TIMEOUT);
@@ -211,7 +211,8 @@ awrap submit --content "fixed version""#,
             &script,
             &[
                 "--gate",
-                "needs-fixed=grep -q fixed \"$AWRAP_CANDIDATE\" || { echo 'candidate must contain: fixed' >&2; exit 1; }",
+                "needs-fixed",
+                "grep -q fixed \"$AWRAP_CANDIDATE\" || { echo 'candidate must contain: fixed' >&2; exit 1; }",
                 "--trace",
                 trace.to_str().unwrap(),
             ],
@@ -259,6 +260,7 @@ sleep 30"#,
             &script,
             &[
                 "--gate",
+                "never",
                 "false",
                 "--max-attempts",
                 "2",
@@ -319,6 +321,7 @@ exit 0"#,
             &script,
             &[
                 "--gate",
+                "never",
                 "false",
                 "--max-attempts",
                 "5",
@@ -454,7 +457,8 @@ awrap submit --summary "add b""#,
             "--mode",
             "patch",
             "--gate",
-            "has-new-file=grep -q 'b.txt' \"$AWRAP_CANDIDATE\" && test -f b.txt",
+            "has-new-file",
+            "grep -q 'b.txt' \"$AWRAP_CANDIDATE\" && test -f b.txt && pwd | grep -q '/verify-'",
         ],
     );
     command.current_dir(&repo);
@@ -481,28 +485,202 @@ awrap submit --summary "add b""#,
     git(&repo, &["apply", "--check", patch_file.to_str().unwrap()]);
 }
 
-#[test]
-fn patch_mode_in_place_excludes_run_directory() {
-    let scratch = Scratch::new("inplace");
+fn init_repo(scratch: &Scratch) -> PathBuf {
     let repo = scratch.path("repo");
     fs::create_dir_all(&repo).unwrap();
     git(&repo, &["init", "--quiet"]);
     fs::write(repo.join("a.txt"), "one\n").unwrap();
     git(&repo, &["add", "a.txt"]);
     git(&repo, &["commit", "--quiet", "-m", "init"]);
+    repo
+}
+
+#[test]
+fn patch_mode_in_place_leaves_index_and_unrelated_files_alone() {
+    let scratch = Scratch::new("inplace");
+    let repo = init_repo(&scratch);
+    fs::write(repo.join("notes.txt"), "private notes\n").unwrap();
+    let status_before = git(&repo, &["status", "--porcelain"]);
+    let stage_before = git(&repo, &["ls-files", "--stage"]);
+    assert_eq!(status_before, "?? notes.txt\n");
 
     let script = scratch.script("printf 'two\\n' >> a.txt\nawrap submit");
-    let mut command = awrap(&scratch, &script, &["--mode", "patch", "--isolate", "none"]);
+    let mut command = awrap(
+        &scratch,
+        &script,
+        &[
+            "--mode",
+            "patch",
+            "--isolate",
+            "none",
+            "--gate",
+            "a",
+            "true",
+        ],
+    );
     command.current_dir(&repo);
     let outcome = run(command, TIMEOUT);
     assert_eq!(outcome.code, Some(0));
     let patch = outcome.stdout_text();
     assert!(patch.contains("+two"), "{patch}");
+    assert!(!patch.contains("notes.txt"), "{patch}");
     assert!(!patch.contains(".tmp"), "{patch}");
     assert_eq!(
         fs::read_to_string(repo.join("a.txt")).unwrap(),
         "one\ntwo\n"
     );
+
+    // Only the agent's edit shows up; the index is exactly as before.
+    assert_eq!(
+        git(&repo, &["status", "--porcelain"]),
+        " M a.txt\n?? notes.txt\n"
+    );
+    assert_eq!(git(&repo, &["ls-files", "--stage"]), stage_before);
+    assert_eq!(git(&repo, &["diff", "--cached", "--name-only"]), "");
+    assert_eq!(git(&repo, &["worktree", "list"]).lines().count(), 1);
+    git(&repo, &["stash"]);
+}
+
+#[test]
+fn patch_mode_keeps_changes_the_agent_committed() {
+    let scratch = Scratch::new("commit");
+    let repo = init_repo(&scratch);
+    let script = scratch.script(
+        r#"printf 'two\n' >> a.txt
+git -c user.name=agent -c user.email=agent@example.com commit --quiet -am step1
+printf 'new\n' > b.txt
+awrap submit"#,
+    );
+    let mut command = awrap(
+        &scratch,
+        &script,
+        &[
+            "--mode",
+            "patch",
+            "--gate",
+            "both",
+            "grep -q two a.txt && test -f b.txt",
+        ],
+    );
+    command.current_dir(&repo);
+    let outcome = run(command, TIMEOUT);
+    assert_eq!(outcome.code, Some(0));
+    let patch = outcome.stdout_text();
+    assert!(patch.contains("+two"), "{patch}");
+    assert!(patch.contains("b.txt"), "{patch}");
+    let patch_file = scratch.path("change.patch");
+    fs::write(&patch_file, &patch).unwrap();
+    git(&repo, &["apply", "--check", patch_file.to_str().unwrap()]);
+    assert_eq!(git(&repo, &["status", "--porcelain"]), "");
+}
+
+#[test]
+fn sigterm_in_patch_mode_cleans_up_and_exits_143() {
+    let scratch = Scratch::new("sigterm");
+    let repo = init_repo(&scratch);
+    let script = scratch.script(
+        r#"touch "$FIXTURE_OUT/started"
+sleep 300"#,
+    );
+    let mut command = awrap(&scratch, &script, &["--mode", "patch"]);
+    command
+        .current_dir(&repo)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = command.spawn().unwrap();
+    let started = Instant::now();
+    while !scratch.path("started").exists() {
+        assert!(started.elapsed() < TIMEOUT, "fixture never started");
+        thread::sleep(Duration::from_millis(20));
+    }
+    let killed = Command::new("kill")
+        .args(["-TERM", &child.id().to_string()])
+        .status()
+        .unwrap();
+    assert!(killed.success());
+    let mut stdout = Vec::new();
+    child
+        .stdout
+        .take()
+        .unwrap()
+        .read_to_end(&mut stdout)
+        .unwrap();
+    let status = child.wait().unwrap();
+    assert_eq!(status.code(), Some(143));
+    assert!(stdout.is_empty());
+    assert!(started.elapsed() < Duration::from_secs(20));
+    assert_eq!(git(&repo, &["worktree", "list"]).lines().count(), 1);
+    let worktrees = repo.join(".git").join("worktrees");
+    assert!(
+        !worktrees.exists() || fs::read_dir(&worktrees).unwrap().count() == 0,
+        "stale .git/worktrees entries"
+    );
+    let leftovers = fs::read_dir(repo.join(".tmp"))
+        .map(|entries| entries.count())
+        .unwrap_or(0);
+    assert_eq!(leftovers, 0);
+    assert_eq!(git(&repo, &["status", "--porcelain"]), "");
+}
+
+#[test]
+fn detached_descendants_are_killed() {
+    let scratch = Scratch::new("setsid");
+    let script = scratch.script(
+        r#"setsid sh -c 'echo $$ > "$FIXTURE_OUT/detached.pid"; exec sleep 300' > /dev/null 2>&1 < /dev/null &
+while [ ! -s "$FIXTURE_OUT/detached.pid" ]; do sleep 0.05; done
+awrap submit --content done"#,
+    );
+    let outcome = run(awrap(&scratch, &script, &[]), TIMEOUT);
+    assert_eq!(outcome.code, Some(0));
+    assert_eq!(outcome.stdout_text(), "done");
+    let pid = fs::read_to_string(scratch.path("detached.pid")).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !process_gone(&pid) {
+        assert!(Instant::now() < deadline, "detached process {pid} survived");
+        thread::sleep(Duration::from_millis(50));
+    }
+}
+
+#[test]
+fn mcp_rejection_feedback_drives_fix() {
+    let scratch = Scratch::new("mcp-retry");
+    let script = scratch.script(
+        r#"session() {
+  printf '%s\n' \
+    '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"fixture","version":"0"}}}' \
+    '{"jsonrpc":"2.0","method":"notifications/initialized"}' \
+    "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"submit\",\"arguments\":{\"content\":\"$1\"}}}" \
+    | awrap internal mcp-server --socket "$AWRAP_SOCKET" --mode content
+}
+session broken > "$FIXTURE_OUT/first.log"
+grep -q '"isError":true' "$FIXTURE_OUT/first.log" || exit 7
+grep -q 'candidate must contain: fixed' "$FIXTURE_OUT/first.log" || exit 6
+session "fixed version" > "$FIXTURE_OUT/second.log"
+grep -q '"isError":false' "$FIXTURE_OUT/second.log" || exit 5"#,
+    );
+    let trace = scratch.path("trace.json");
+    let outcome = run(
+        awrap(
+            &scratch,
+            &script,
+            &[
+                "--gate",
+                "needs-fixed",
+                "grep -q fixed \"$AWRAP_CANDIDATE\" || { echo 'candidate must contain: fixed' >&2; exit 1; }",
+                "--trace",
+                trace.to_str().unwrap(),
+            ],
+        ),
+        TIMEOUT,
+    );
+    assert_eq!(outcome.code, Some(0));
+    assert_eq!(outcome.stdout_text(), "fixed version");
+    let first = fs::read_to_string(scratch.path("first.log")).unwrap();
+    assert!(first.contains("REJECTED: attempt 1"), "{first}");
+    let trace = read_json(&trace);
+    assert_eq!(trace["attempts"].as_array().unwrap().len(), 2);
+    assert_eq!(trace["soft_budget_reached"], false);
 }
 
 #[test]

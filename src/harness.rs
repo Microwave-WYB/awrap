@@ -49,6 +49,9 @@ pub struct LaunchContext<'a> {
     pub mcp_config: &'a Path,
     /// Private directory for this run; removed when the run ends.
     pub run_dir: &'a Path,
+    /// Directory holding only an `awrap` symlink; prepended to `PATH`.
+    pub bin_dir: &'a Path,
+    pub hard_timeout: std::time::Duration,
     pub cwd: &'a Path,
     pub model: Option<&'a str>,
     pub effort: Option<Effort>,
@@ -87,14 +90,9 @@ pub enum HarnessError {
 
 /// Environment every harness receives.
 pub fn base_env(ctx: &LaunchContext<'_>) -> Vec<(OsString, OsString)> {
-    let mut path = OsString::new();
-    if let Some(dir) = ctx.exe.parent() {
-        path.push(dir.as_os_str());
-    }
+    let mut path = OsString::from(ctx.bin_dir.as_os_str());
     if let Some(host_path) = &ctx.host.path {
-        if !path.is_empty() {
-            path.push(":");
-        }
+        path.push(":");
         path.push(host_path);
     }
     vec![
@@ -108,8 +106,22 @@ pub fn base_env(ctx: &LaunchContext<'_>) -> Vec<(OsString, OsString)> {
     ]
 }
 
+/// Git variables that would redirect git commands to another repository.
+pub const GIT_REDIRECT_VARS: [&str; 3] = ["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE"];
+
+/// Variables removed from every harness environment.
+pub fn base_env_remove() -> Vec<OsString> {
+    GIT_REDIRECT_VARS.iter().map(OsString::from).collect()
+}
+
 /// The `awrap internal mcp-server` launch entry shared by MCP config files.
-pub fn mcp_server_entry(exe: &Path, socket: &Path, token: &str) -> serde_json::Value {
+/// The token travels in `env`, not in argv, so `ps` does not show it.
+pub fn mcp_server_entry(
+    exe: &Path,
+    socket: &Path,
+    token: &str,
+    mode: DeliveryMode,
+) -> serde_json::Value {
     json!({
         "command": exe.to_string_lossy(),
         "args": [
@@ -117,15 +129,24 @@ pub fn mcp_server_entry(exe: &Path, socket: &Path, token: &str) -> serde_json::V
             "mcp-server",
             "--socket",
             socket.to_string_lossy(),
-            "--token",
-            token,
+            "--mode",
+            mode.name(),
         ],
+        "env": {
+            "AWRAP_SOCKET": socket.to_string_lossy(),
+            "AWRAP_TOKEN": token,
+        },
     })
 }
 
 /// A standard `mcpServers` config file with the awrap server.
-pub fn mcp_config_json(exe: &Path, socket: &Path, token: &str) -> serde_json::Value {
-    json!({ "mcpServers": { "awrap": mcp_server_entry(exe, socket, token) } })
+pub fn mcp_config_json(
+    exe: &Path,
+    socket: &Path,
+    token: &str,
+    mode: DeliveryMode,
+) -> serde_json::Value {
+    json!({ "mcpServers": { "awrap": mcp_server_entry(exe, socket, token, mode) } })
 }
 
 /// Instructions that tell the agent how to submit.
@@ -185,6 +206,7 @@ pub(crate) mod test_support {
         pub prompt_file: PathBuf,
         pub mcp_config: PathBuf,
         pub run_dir: PathBuf,
+        pub bin_dir: PathBuf,
         pub cwd: PathBuf,
         pub host: HostEnv,
     }
@@ -197,6 +219,7 @@ pub(crate) mod test_support {
                 prompt_file: run_dir.join("prompt.md"),
                 mcp_config: run_dir.join("mcp.json"),
                 cwd: PathBuf::from("/work/project"),
+                bin_dir: run_dir.join("bin"),
                 run_dir,
                 host,
             }
@@ -218,6 +241,8 @@ pub(crate) mod test_support {
                 prompt_file: &self.prompt_file,
                 mcp_config: &self.mcp_config,
                 run_dir: &self.run_dir,
+                bin_dir: &self.bin_dir,
+                hard_timeout: std::time::Duration::from_secs(300),
                 cwd: &self.cwd,
                 model: Some("provider/model"),
                 effort: Some(Effort::High),
@@ -253,7 +278,7 @@ mod tests {
                 .find(|(key, _)| key == k)
                 .map(|(_, v)| v.to_string_lossy().into_owned())
         };
-        assert_eq!(get("PATH").as_deref(), Some("/opt/awrap/bin:/usr/bin"));
+        assert_eq!(get("PATH").as_deref(), Some("/run/x/bin:/usr/bin"));
         assert_eq!(get("AWRAP_MODE").as_deref(), Some("content"));
         assert_eq!(get("AWRAP_SOCKET").as_deref(), Some("/run/x/submit.sock"));
         assert_eq!(
@@ -264,7 +289,12 @@ mod tests {
 
     #[test]
     fn mcp_config_launches_internal_server() {
-        let value = mcp_config_json(Path::new("/bin/awrap"), Path::new("/s.sock"), "tok");
+        let value = mcp_config_json(
+            Path::new("/bin/awrap"),
+            Path::new("/s.sock"),
+            "tok",
+            DeliveryMode::Content,
+        );
         let entry = &value["mcpServers"]["awrap"];
         assert_eq!(entry["command"], "/bin/awrap");
         assert_eq!(
@@ -274,10 +304,12 @@ mod tests {
                 "mcp-server",
                 "--socket",
                 "/s.sock",
-                "--token",
-                "tok"
+                "--mode",
+                "content"
             ])
         );
+        assert_eq!(entry["env"]["AWRAP_TOKEN"], "tok");
+        assert!(!entry.to_string().contains("--token"));
     }
 
     #[test]

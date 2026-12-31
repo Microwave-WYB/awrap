@@ -8,19 +8,36 @@ use std::path::{Path, PathBuf};
 
 use serde_json::{Value, json};
 
+use crate::config::ModeKind;
 use crate::protocol::{Request, Response, Submission, send_request};
 
-const DEFAULT_PROTOCOL_VERSION: &str = "2025-06-18";
+/// MCP protocol versions this server speaks, newest first.
+pub const SUPPORTED_PROTOCOL_VERSIONS: [&str; 4] =
+    ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
+
+/// The client's version when supported, otherwise the newest supported one.
+pub fn negotiate_version(requested: Option<&str>) -> &'static str {
+    SUPPORTED_PROTOCOL_VERSIONS
+        .iter()
+        .find(|v| Some(**v) == requested)
+        .unwrap_or(&SUPPORTED_PROTOCOL_VERSIONS[0])
+}
 
 pub struct McpServer {
     socket: PathBuf,
     token: String,
+    mode: ModeKind,
     cwd: PathBuf,
 }
 
 impl McpServer {
-    pub fn new(socket: PathBuf, token: String, cwd: PathBuf) -> Self {
-        Self { socket, token, cwd }
+    pub fn new(socket: PathBuf, token: String, mode: ModeKind, cwd: PathBuf) -> Self {
+        Self {
+            socket,
+            token,
+            mode,
+            cwd,
+        }
     }
 
     /// Serve until stdin closes.
@@ -61,10 +78,8 @@ impl McpServer {
         let params = message.get("params").cloned().unwrap_or(Value::Null);
         Some(match method {
             "initialize" => {
-                let version = params
-                    .get("protocolVersion")
-                    .and_then(Value::as_str)
-                    .unwrap_or(DEFAULT_PROTOCOL_VERSION);
+                let version =
+                    negotiate_version(params.get("protocolVersion").and_then(Value::as_str));
                 result_reply(
                     id,
                     json!({
@@ -82,23 +97,16 @@ impl McpServer {
         })
     }
 
-    fn mode(&self) -> Option<String> {
-        match send_request(&self.socket, &self.token, Request::Status) {
-            Ok(Response::Status(status)) => Some(status.mode),
-            _ => None,
-        }
-    }
-
     fn tools(&self) -> Value {
-        let submit_schema = match self.mode().as_deref() {
-            Some("patch") => json!({
+        let submit_schema = match self.mode {
+            ModeKind::Patch => json!({
                 "type": "object",
                 "properties": {
                     "summary": { "type": "string", "description": "Short description of the change." }
                 },
                 "additionalProperties": false
             }),
-            _ => json!({
+            ModeKind::Content => json!({
                 "type": "object",
                 "properties": {
                     "content": { "type": "string", "description": "The complete artifact text." },
@@ -187,7 +195,12 @@ mod tests {
     use super::*;
 
     fn server() -> McpServer {
-        McpServer::new("/nonexistent/awrap.sock".into(), "t".into(), "/work".into())
+        McpServer::new(
+            "/nonexistent/awrap.sock".into(),
+            "t".into(),
+            ModeKind::Content,
+            "/work".into(),
+        )
     }
 
     #[test]
@@ -197,6 +210,13 @@ mod tests {
             .handle_line(r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26"}}"#)
             .unwrap();
         assert_eq!(reply["result"]["protocolVersion"], "2025-03-26");
+        let reply = server
+            .handle_line(r#"{"jsonrpc":"2.0","id":9,"method":"initialize","params":{"protocolVersion":"2099-01-01"}}"#)
+            .unwrap();
+        assert_eq!(
+            reply["result"]["protocolVersion"],
+            SUPPORTED_PROTOCOL_VERSIONS[0]
+        );
         assert_eq!(reply["result"]["serverInfo"]["name"], "awrap");
         assert!(
             server
@@ -210,6 +230,14 @@ mod tests {
         let names: Vec<_> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
         assert_eq!(names, ["submit", "budget_status"]);
         assert_eq!(reply["id"], "a");
+        assert!(tools[0]["inputSchema"]["properties"]["content"].is_object());
+        let patch = McpServer::new("/x".into(), "t".into(), ModeKind::Patch, "/w".into());
+        let reply = patch
+            .handle_line(r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#)
+            .unwrap();
+        let schema = &reply["result"]["tools"][0]["inputSchema"]["properties"];
+        assert!(schema["summary"].is_object());
+        assert!(schema["content"].is_null());
     }
 
     #[test]

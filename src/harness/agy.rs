@@ -4,7 +4,9 @@
 //! alone and the agent submits with the `awrap submit` command instead. The
 //! protocol instructions are prepended to the prompt.
 
-use super::{HarnessError, LaunchContext, LaunchPlan, base_env, protocol_instructions};
+use super::{
+    HarnessError, LaunchContext, LaunchPlan, base_env, base_env_remove, protocol_instructions,
+};
 use crate::config::Effort;
 
 /// Linux limits a single argv string to 128 KiB; agy takes the prompt as one.
@@ -58,7 +60,7 @@ pub fn plan(ctx: &LaunchContext<'_>) -> Result<LaunchPlan, HarnessError> {
         program: "agy".into(),
         args: args.into_iter().map(Into::into).collect(),
         env: base_env(ctx),
-        env_remove: Vec::new(),
+        env_remove: base_env_remove(),
         stdin: None,
         cwd: ctx.cwd.to_path_buf(),
     })

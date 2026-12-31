@@ -2,23 +2,23 @@
 //! returned by [`crate::state::transition`] from a single event loop.
 
 use std::collections::HashMap;
-use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
 
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
-use tokio::signal::unix::{SignalKind, signal};
+use tokio::signal::unix::{Signal, SignalKind, signal};
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 use tokio::time::{Instant, sleep_until};
 
 use crate::config::{DeliveryMode, GateSpec, HarnessConfig, Isolation, ValidatedConfig};
 use crate::delivery::{self, Trace};
-use crate::gate::run_gates;
+use crate::gate::{GateResult, run_gates};
 use crate::harness::{self, HarnessError, HostEnv, LaunchContext, fixture};
-use crate::process::{OutputDrain, exit_code, terminate_group};
+use crate::process::{OutputDrain, become_subreaper, exit_code, reap_orphans, terminate_group};
 use crate::protocol::{
     Envelope, MAX_REQUEST_BYTES, Request, Response, Submission, generate_token, random_hex,
     tokens_equal,
@@ -40,9 +40,59 @@ struct Report {
     soft_budget_reached: bool,
 }
 
+/// SIGINT, SIGTERM and SIGHUP, captured for the whole run.
+struct Signals {
+    int: Signal,
+    term: Signal,
+    hup: Signal,
+}
+
+impl Signals {
+    fn install() -> std::io::Result<Self> {
+        Ok(Self {
+            int: signal(SignalKind::interrupt())?,
+            term: signal(SignalKind::terminate())?,
+            hup: signal(SignalKind::hangup())?,
+        })
+    }
+
+    /// Wait for the next signal.
+    async fn recv(&mut self) -> Sig {
+        loop {
+            let received = tokio::select! {
+                s = self.int.recv() => s.map(|()| Sig::Int),
+                s = self.term.recv() => s.map(|()| Sig::Term),
+                s = self.hup.recv() => s.map(|()| Sig::Hup),
+            };
+            if let Some(sig) = received {
+                return sig;
+            }
+        }
+    }
+
+    /// A signal that already arrived, without waiting.
+    async fn pending(&mut self) -> Option<Sig> {
+        tokio::select! {
+            biased;
+            sig = self.recv() => Some(sig),
+            () = std::future::ready(()) => None,
+        }
+    }
+}
+
 /// Run to completion and return the stop cause. Writes the trace if asked.
 pub async fn run(config: ValidatedConfig) -> StopCause {
     let started = std::time::Instant::now();
+    let mut signals = match Signals::install() {
+        Ok(signals) => signals,
+        Err(err) => {
+            eprintln!("awrap: cannot install signal handlers: {err}");
+            return StopCause::ExecError;
+        }
+    };
+    if let Err(err) = become_subreaper() {
+        eprintln!("awrap: cannot become a child subreaper: {err}");
+    }
     let run_id = match random_hex(6) {
         Ok(id) => id,
         Err(err) => {
@@ -52,12 +102,13 @@ pub async fn run(config: ValidatedConfig) -> StopCause {
     };
     let mut report = Report::default();
     let cause = match std::env::current_dir() {
-        Ok(cwd) => execute(&config, &run_id, &cwd, &mut report).await,
+        Ok(cwd) => execute(&config, &run_id, &cwd, &mut report, &mut signals).await,
         Err(err) => {
             eprintln!("awrap: cannot read the current directory: {err}");
             StopCause::ExecError
         }
     };
+    reap_orphans(config.kill_grace).await;
     eprintln!(
         "awrap: run {run_id} finished: {} (exit {})",
         describe(cause),
@@ -90,7 +141,9 @@ fn describe(cause: StopCause) -> String {
         StopCause::ValidationError => "validation error".into(),
         StopCause::AttemptsExhausted => "attempts exhausted".into(),
         StopCause::NoSubmission { harness_exit_code } => match harness_exit_code {
-            Some(code) => format!("harness exited with code {code} without an accepted submission"),
+            Some(code) => {
+                format!("harness exited with code {code} without an accepted submission")
+            }
             None => "harness exited without an accepted submission".into(),
         },
         StopCause::HardTimeout => "hard timeout".into(),
@@ -99,7 +152,7 @@ fn describe(cause: StopCause) -> String {
             match signal {
                 Sig::Int => "INT",
                 Sig::Term => "TERM",
-                Sig::Kill => "KILL",
+                Sig::Hup => "HUP",
             }
         ),
         StopCause::ExecError => "execution error".into(),
@@ -111,17 +164,18 @@ async fn execute(
     run_id: &str,
     cwd: &Path,
     report: &mut Report,
+    signals: &mut Signals,
 ) -> StopCause {
     if let Some(condition) = &config.skip_unless {
-        match condition_holds(condition, cwd, config.budget.hard_timeout()).await {
+        match condition_holds(condition, cwd, config.budget.hard_timeout(), signals).await {
             Ok(true) => {}
             Ok(false) => {
                 eprintln!("awrap: skip-unless condition failed; skipping the run");
                 return StopCause::Skipped;
             }
-            Err(message) => {
+            Err(Failure(cause, message)) => {
                 eprintln!("awrap: {message}");
-                return StopCause::ExecError;
+                return cause;
             }
         }
     }
@@ -132,27 +186,39 @@ async fn execute(
             return cause;
         }
     };
-    let cause = match run_harness(config, &workspace, report).await {
-        Ok(cause) => cause,
-        Err(Failure(cause, message)) => {
-            eprintln!("awrap: {message}");
-            cause
-        }
+    let cause = match signals.pending().await {
+        Some(sig) => StopCause::Signal { signal: sig },
+        None => match run_harness(config, &workspace, report, signals).await {
+            Ok(cause) => cause,
+            Err(Failure(cause, message)) => {
+                eprintln!("awrap: {message}");
+                cause
+            }
+        },
     };
     workspace.cleanup();
     cause
 }
 
-/// A setup failure: the stop cause to report and a message for stderr.
+/// A failure outside the state machine: the stop cause and a message.
 struct Failure(StopCause, String);
 
 fn exec_error(message: impl Into<String>) -> Failure {
     Failure(StopCause::ExecError, message.into())
 }
 
-/// Run `sh -c condition`; its stdout goes to stderr.
-async fn condition_holds(condition: &str, cwd: &Path, timeout: Duration) -> Result<bool, String> {
-    let mut child = tokio::process::Command::new("sh")
+/// Run `sh -c condition`; its stdout goes to stderr. A signal stops it.
+async fn condition_holds(
+    condition: &str,
+    cwd: &Path,
+    timeout: Duration,
+    signals: &mut Signals,
+) -> Result<bool, Failure> {
+    let mut command = tokio::process::Command::new("sh");
+    for key in harness::GIT_REDIRECT_VARS {
+        command.env_remove(key);
+    }
+    let mut child = command
         .arg("-c")
         .arg(condition)
         .current_dir(cwd)
@@ -160,33 +226,50 @@ async fn condition_holds(condition: &str, cwd: &Path, timeout: Duration) -> Resu
         .stdout(Stdio::from(std::io::stderr()))
         .process_group(0)
         .spawn()
-        .map_err(|e| format!("cannot run skip-unless command: {e}"))?;
+        .map_err(|e| exec_error(format!("cannot run skip-unless command: {e}")))?;
     let pgid = child.id();
-    match tokio::time::timeout(timeout, child.wait()).await {
-        Ok(status) => status
-            .map(|s| s.success())
-            .map_err(|e| format!("skip-unless command failed: {e}")),
-        Err(_) => {
-            if let Some(pgid) = pgid {
-                let _ = terminate_group(&mut child, pgid, Duration::from_millis(500)).await;
-            }
-            Err("skip-unless command timed out".into())
+    let outcome = tokio::select! {
+        status = child.wait() => {
+            return status
+                .map(|s| s.success())
+                .map_err(|e| exec_error(format!("skip-unless command failed: {e}")));
         }
+        _ = tokio::time::sleep(timeout) => exec_error("skip-unless command timed out"),
+        sig = signals.recv() => Failure(
+            StopCause::Signal { signal: sig },
+            "interrupted while running the skip-unless command".into(),
+        ),
+    };
+    if let Some(pgid) = pgid {
+        let _ = terminate_group(&mut child, pgid, Duration::from_millis(500)).await;
     }
+    Err(outcome)
+}
+
+/// Patch mode: where the agent edits, what its changes are measured against,
+/// and where in the tree the harness starts.
+#[derive(Debug, Clone)]
+struct PatchSetup {
+    repo: PathBuf,
+    /// The tree whose diff is the candidate.
+    tree: PathBuf,
+    /// Commit (worktree isolation) or tree object (in place) the run started from.
+    base: String,
+    /// The run directory relative to `tree`, when it sits inside it.
+    exclude: Option<PathBuf>,
+    /// The harness working directory relative to the tree root.
+    subdir: PathBuf,
 }
 
 /// Files and directories that live for one run.
 struct Workspace {
     run_dir: PathBuf,
+    bin_dir: PathBuf,
     socket: PathBuf,
     socket_outside_run_dir: bool,
     /// Where the harness starts.
     harness_cwd: PathBuf,
-    /// Where gates run.
-    gate_cwd: PathBuf,
-    /// Patch mode: the tree whose diff is the candidate, and a path to leave
-    /// out of the diff (the run directory, when it sits inside that tree).
-    patch_tree: Option<(PathBuf, Option<PathBuf>)>,
+    patch: Option<PatchSetup>,
     /// Isolated patch mode: (repository, worktree) to remove at the end.
     worktree: Option<(PathBuf, PathBuf)>,
 }
@@ -203,8 +286,8 @@ impl Workspace {
         let base = match (&config.work_dir, &repo) {
             (Some(dir), _) => absolutize(cwd, dir),
             (None, Some(repo)) => repo.join(".tmp"),
-            (None, None) => match std::env::var_os("XDG_RUNTIME_DIR").filter(|v| !v.is_empty()) {
-                Some(runtime) => PathBuf::from(runtime).join("awrap"),
+            (None, None) => match private_runtime_dir() {
+                Some(runtime) => runtime.join("awrap"),
                 None => cwd.join(".tmp"),
             },
         };
@@ -218,45 +301,82 @@ impl Workspace {
         let (socket, socket_outside_run_dir) = socket_path(&run_dir, run_id);
 
         let mut workspace = Workspace {
+            bin_dir: run_dir.join("bin"),
             run_dir: run_dir.clone(),
             socket,
             socket_outside_run_dir,
             harness_cwd: cwd.to_path_buf(),
-            gate_cwd: cwd.to_path_buf(),
-            patch_tree: None,
+            patch: None,
             worktree: None,
         };
-        if let (DeliveryMode::Patch { isolation }, Some(repo)) = (config.mode, repo) {
-            match isolation {
-                Isolation::Worktree => {
-                    let worktree = run_dir.join("wt");
-                    if let Err(message) = delivery::add_worktree(&repo, &worktree) {
-                        workspace.cleanup();
-                        return Err(exec_error(message));
-                    }
-                    let subdir = std::fs::canonicalize(cwd)
-                        .ok()
-                        .and_then(|c| c.strip_prefix(&repo).ok().map(Path::to_path_buf))
-                        .unwrap_or_default();
-                    let start = worktree.join(subdir);
-                    workspace.harness_cwd = if start.is_dir() {
-                        start
-                    } else {
-                        worktree.clone()
-                    };
-                    workspace.gate_cwd = workspace.harness_cwd.clone();
-                    workspace.patch_tree = Some((worktree.clone(), None));
-                    workspace.worktree = Some((repo, worktree));
-                }
-                Isolation::InPlace => {
-                    let exclude = std::fs::canonicalize(&run_dir)
-                        .ok()
-                        .and_then(|d| d.strip_prefix(&repo).ok().map(Path::to_path_buf));
-                    workspace.patch_tree = Some((repo, exclude));
-                }
-            }
+        if let Err(failure) = workspace.populate(config, cwd, repo) {
+            workspace.cleanup();
+            return Err(failure);
         }
         Ok(workspace)
+    }
+
+    fn populate(
+        &mut self,
+        config: &ValidatedConfig,
+        cwd: &Path,
+        repo: Option<PathBuf>,
+    ) -> Result<(), Failure> {
+        let exe = std::env::current_exe()
+            .map_err(|e| exec_error(format!("cannot locate the awrap binary: {e}")))?;
+        std::fs::create_dir(&self.bin_dir)
+            .and_then(|()| std::os::unix::fs::symlink(&exe, self.bin_dir.join("awrap")))
+            .map_err(|e| exec_error(format!("cannot create {}: {e}", self.bin_dir.display())))?;
+
+        let (DeliveryMode::Patch { isolation }, Some(repo)) = (config.mode, repo) else {
+            return Ok(());
+        };
+        let subdir = std::fs::canonicalize(cwd)
+            .ok()
+            .and_then(|c| c.strip_prefix(&repo).ok().map(Path::to_path_buf))
+            .unwrap_or_default();
+        let setup = match isolation {
+            Isolation::Worktree => {
+                let base = delivery::head_rev(&repo).map_err(exec_error)?;
+                let worktree = self.run_dir.join("wt");
+                delivery::add_worktree(&repo, &worktree, &base).map_err(exec_error)?;
+                self.worktree = Some((repo.clone(), worktree.clone()));
+                let start = worktree.join(&subdir);
+                self.harness_cwd = if start.is_dir() {
+                    start
+                } else {
+                    worktree.clone()
+                };
+                PatchSetup {
+                    repo,
+                    tree: worktree,
+                    base,
+                    exclude: None,
+                    subdir,
+                }
+            }
+            Isolation::InPlace => {
+                delivery::head_rev(&repo).map_err(exec_error)?;
+                let exclude = std::fs::canonicalize(&self.run_dir)
+                    .ok()
+                    .and_then(|d| d.strip_prefix(&repo).ok().map(Path::to_path_buf));
+                let base = delivery::snapshot_tree(
+                    &repo,
+                    &self.run_dir.join("base-index"),
+                    exclude.as_deref(),
+                )
+                .map_err(exec_error)?;
+                PatchSetup {
+                    tree: repo.clone(),
+                    repo,
+                    base,
+                    exclude,
+                    subdir,
+                }
+            }
+        };
+        self.patch = Some(setup);
+        Ok(())
     }
 
     fn cleanup(&self) {
@@ -267,6 +387,10 @@ impl Workspace {
         }
         if let Err(err) = std::fs::remove_dir_all(&self.run_dir) {
             eprintln!("awrap: cannot remove {}: {err}", self.run_dir.display());
+        }
+        if let Some(patch) = &self.patch {
+            // Drop records of verify worktrees whose directories are gone.
+            let _ = delivery::git(&patch.repo, &["worktree", "prune"]);
         }
         if self.socket_outside_run_dir {
             let _ = std::fs::remove_file(&self.socket);
@@ -282,23 +406,30 @@ fn absolutize(cwd: &Path, path: &Path) -> PathBuf {
     }
 }
 
-/// `<run_dir>/submit.sock` when short enough, else a short path in
-/// `$XDG_RUNTIME_DIR` or `/tmp`. The flag says whether it is outside the run dir.
+/// `$XDG_RUNTIME_DIR` when it is set, a directory, and private (mode 0700).
+fn private_runtime_dir() -> Option<PathBuf> {
+    let dir = PathBuf::from(std::env::var_os("XDG_RUNTIME_DIR").filter(|v| !v.is_empty())?);
+    let meta = std::fs::metadata(&dir).ok()?;
+    (meta.is_dir() && meta.mode() & 0o077 == 0).then_some(dir)
+}
+
+/// A short socket path: `$XDG_RUNTIME_DIR/awrap-<id>.sock` when that
+/// directory is private, else `<run_dir>/submit.sock`, else `/tmp`. Some
+/// filesystems (FUSE, 9p) cannot hold sockets, which is why the runtime
+/// directory comes first. The flag says whether it is outside the run dir.
 fn socket_path(run_dir: &Path, run_id: &str) -> (PathBuf, bool) {
-    let local = run_dir.join("submit.sock");
-    if local.as_os_str().len() < MAX_SOCKET_PATH {
-        return (local, false);
-    }
-    let runtime = std::env::var_os("XDG_RUNTIME_DIR")
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from);
-    for base in runtime.into_iter().chain([PathBuf::from("/tmp")]) {
-        let candidate = base.join(format!("awrap-{run_id}.sock"));
+    let name = format!("awrap-{run_id}.sock");
+    if let Some(runtime) = private_runtime_dir() {
+        let candidate = runtime.join(&name);
         if candidate.as_os_str().len() < MAX_SOCKET_PATH {
             return (candidate, true);
         }
     }
-    (local, false)
+    let local = run_dir.join("submit.sock");
+    if local.as_os_str().len() < MAX_SOCKET_PATH {
+        return (local, false);
+    }
+    (PathBuf::from("/tmp").join(name), true)
 }
 
 /// A request from a client connection, with the channel for its reply.
@@ -320,12 +451,21 @@ async fn accept_loop(listener: UnixListener, token: String, inbound: mpsc::Sende
 
 async fn serve_connection(stream: UnixStream, token: String, inbound: mpsc::Sender<Inbound>) {
     let (read, mut write) = stream.into_split();
-    let limit = u64::try_from(MAX_REQUEST_BYTES).unwrap_or(u64::MAX);
+    // One byte past the limit tells an oversized request from a full one.
+    let limit = u64::try_from(MAX_REQUEST_BYTES)
+        .unwrap_or(u64::MAX)
+        .saturating_add(1);
     let mut reader = BufReader::new(read.take(limit));
     let mut line = Vec::new();
     let response = match reader.read_until(b'\n', &mut line).await {
         Err(err) => Response::Invalid {
             message: format!("cannot read request: {err}"),
+        },
+        Ok(_) if line.len() > MAX_REQUEST_BYTES => Response::Invalid {
+            message: format!(
+                "request exceeds {} MiB; submit large artifacts with `awrap submit --file`",
+                MAX_REQUEST_BYTES / (1024 * 1024)
+            ),
         },
         Ok(_) => match serde_json::from_slice::<Envelope>(&line) {
             Err(err) => Response::Invalid {
@@ -359,60 +499,121 @@ async fn serve_connection(stream: UnixStream, token: String, inbound: mpsc::Send
 /// What a check task needs; cloned into each task.
 #[derive(Clone)]
 struct CheckContext {
-    mode: DeliveryMode,
     run_dir: PathBuf,
-    patch_tree: Option<(PathBuf, Option<PathBuf>)>,
-    gate_cwd: PathBuf,
+    patch: Option<PatchSetup>,
+    content_gate_cwd: PathBuf,
     gates: Vec<GateSpec>,
     kill_grace: Duration,
 }
 
-async fn prepare_candidate(
-    ctx: &CheckContext,
-    submission: Submission,
-    candidate: &Path,
-) -> Result<(), String> {
-    match ctx.mode {
-        DeliveryMode::Content => {
-            let bytes = match (submission.content, submission.path) {
-                (Some(_), Some(_)) => return Err("pass either content or path, not both".into()),
-                (None, None) => {
-                    return Err(
-                        "content mode needs `content` or `path` (for example `awrap submit --file out.txt`)"
-                            .into(),
-                    );
-                }
-                (Some(content), None) => content.into_bytes(),
-                (None, Some(path)) => tokio::fs::read(&path)
-                    .await
-                    .map_err(|e| format!("cannot read {}: {e}", path.display()))?,
-            };
-            tokio::fs::write(candidate, bytes)
-                .await
-                .map_err(|e| format!("cannot store the candidate: {e}"))
+/// Store a content-mode submission as the candidate file.
+async fn store_content(submission: Submission, candidate: &Path) -> Result<(), String> {
+    let bytes = match (submission.content, submission.path) {
+        (Some(_), Some(_)) => return Err("pass either content or path, not both".into()),
+        (None, None) => {
+            return Err(
+                "content mode needs `content` or `path` (for example `awrap submit --file out.txt`)"
+                    .into(),
+            );
         }
-        DeliveryMode::Patch { .. } => {
-            if submission.content.is_some() || submission.path.is_some() {
-                return Err(
-                    "patch mode submits the working tree changes; edit files and call submit without content or path"
-                        .into(),
-                );
-            }
-            let Some((tree, exclude)) = ctx.patch_tree.clone() else {
-                return Err("patch mode has no working tree".into());
-            };
-            let patch = tokio::task::spawn_blocking(move || {
-                delivery::export_patch(&tree, exclude.as_deref())
-            })
+        (Some(content), None) => content.into_bytes(),
+        (None, Some(path)) => tokio::fs::read(&path)
             .await
-            .map_err(|e| format!("patch export failed: {e}"))??;
-            if patch.is_empty() {
-                return Err("there are no changes to submit".into());
-            }
-            tokio::fs::write(candidate, patch)
-                .await
-                .map_err(|e| format!("cannot store the candidate: {e}"))
+            .map_err(|e| format!("cannot read {}: {e}", path.display()))?,
+    };
+    tokio::fs::write(candidate, bytes)
+        .await
+        .map_err(|e| format!("cannot store the candidate: {e}"))
+}
+
+async fn blocking<T: Send + 'static>(
+    work: impl FnOnce() -> Result<T, String> + Send + 'static,
+) -> Result<T, String> {
+    tokio::task::spawn_blocking(work)
+        .await
+        .map_err(|e| format!("background task failed: {e}"))?
+}
+
+fn apply_failure(message: String) -> GateResult {
+    GateResult {
+        name: "git-apply".into(),
+        exit_code: Some(1),
+        timed_out: false,
+        duration_ms: 0,
+        output: message,
+    }
+}
+
+/// Patch mode: export the candidate patch, apply it to a clean verify
+/// worktree of the base, and run the gates there.
+async fn check_patch(
+    ctx: &CheckContext,
+    patch: PatchSetup,
+    seq: u32,
+    submission: Submission,
+    cancel: watch::Receiver<bool>,
+) -> CheckOutcome {
+    if submission.content.is_some() || submission.path.is_some() {
+        return CheckOutcome::Invalid(
+            "patch mode submits the working tree changes; edit files and call submit without content or path"
+                .into(),
+        );
+    }
+    let candidate = ctx.run_dir.join(format!("candidate-{seq}.patch"));
+    let index = ctx.run_dir.join(format!("index-{seq}"));
+    let exported = {
+        let patch = patch.clone();
+        blocking(move || {
+            delivery::export_patch(&patch.tree, &patch.base, &index, patch.exclude.as_deref())
+        })
+        .await
+    };
+    let bytes = match exported {
+        Ok(bytes) if bytes.is_empty() => {
+            return CheckOutcome::Invalid("there are no changes to submit".into());
         }
+        Ok(bytes) => bytes,
+        Err(message) => return CheckOutcome::Invalid(message),
+    };
+    if let Err(err) = tokio::fs::write(&candidate, bytes).await {
+        return CheckOutcome::Invalid(format!("cannot store the candidate: {err}"));
+    }
+
+    let verify = ctx.run_dir.join(format!("verify-{seq}"));
+    let prepared = {
+        let (repo, verify, base, candidate) = (
+            patch.repo.clone(),
+            verify.clone(),
+            patch.base.clone(),
+            candidate.clone(),
+        );
+        blocking(move || delivery::prepare_verify_tree(&repo, &verify, &base, &candidate)).await
+    };
+    let gates = match prepared {
+        Err(message) => {
+            remove_verify(&patch.repo, &verify).await;
+            return CheckOutcome::Invalid(format!("cannot build the verify tree: {message}"));
+        }
+        Ok(Err(message)) => vec![apply_failure(message)],
+        Ok(Ok(())) => {
+            let start = verify.join(&patch.subdir);
+            let cwd = if start.is_dir() {
+                start
+            } else {
+                verify.clone()
+            };
+            eprintln!("awrap: checking submission {seq} in a clean verify tree");
+            run_gates(&ctx.gates, &candidate, &cwd, ctx.kill_grace, cancel).await
+        }
+    };
+    remove_verify(&patch.repo, &verify).await;
+    CheckOutcome::Checked { candidate, gates }
+}
+
+async fn remove_verify(repo: &Path, verify: &Path) {
+    let (repo, verify) = (repo.to_path_buf(), verify.to_path_buf());
+    if let Err(message) = blocking(move || delivery::remove_worktree(&repo, &verify)).await {
+        eprintln!("awrap: {message}");
     }
 }
 
@@ -422,21 +623,31 @@ async fn check_submission(
     submission: Submission,
     cancel: watch::Receiver<bool>,
 ) -> CheckOutcome {
-    let candidate = ctx.run_dir.join(format!("candidate-{seq}"));
-    if let Err(message) = prepare_candidate(&ctx, submission, &candidate).await {
+    let outcome = match ctx.patch.clone() {
+        Some(patch) => check_patch(&ctx, patch, seq, submission, cancel).await,
+        None => {
+            let candidate = ctx.run_dir.join(format!("candidate-{seq}"));
+            match store_content(submission, &candidate).await {
+                Err(message) => CheckOutcome::Invalid(message),
+                Ok(()) => {
+                    eprintln!("awrap: checking submission {seq}");
+                    let gates = run_gates(
+                        &ctx.gates,
+                        &candidate,
+                        &ctx.content_gate_cwd,
+                        ctx.kill_grace,
+                        cancel,
+                    )
+                    .await;
+                    CheckOutcome::Checked { candidate, gates }
+                }
+            }
+        }
+    };
+    if let CheckOutcome::Invalid(message) = &outcome {
         eprintln!("awrap: invalid submission: {message}");
-        return CheckOutcome::Invalid(message);
     }
-    eprintln!("awrap: checking submission {seq}");
-    let gates = run_gates(
-        &ctx.gates,
-        &candidate,
-        &ctx.gate_cwd,
-        ctx.kill_grace,
-        cancel,
-    )
-    .await;
-    CheckOutcome::Checked { candidate, gates }
+    outcome
 }
 
 fn log_reply(response: &Response) {
@@ -454,6 +665,7 @@ async fn run_harness(
     config: &ValidatedConfig,
     workspace: &Workspace,
     report: &mut Report,
+    signals: &mut Signals,
 ) -> Result<StopCause, Failure> {
     let token = generate_token().map_err(|e| exec_error(format!("cannot create token: {e}")))?;
     let exe = std::env::current_exe()
@@ -462,7 +674,7 @@ async fn run_harness(
     std::fs::write(&prompt_file, &config.prompt)
         .map_err(|e| exec_error(format!("cannot write prompt file: {e}")))?;
     let mcp_config = workspace.run_dir.join("mcp.json");
-    let mcp_json = harness::mcp_config_json(&exe, &workspace.socket, &token);
+    let mcp_json = harness::mcp_config_json(&exe, &workspace.socket, &token, config.mode);
     std::fs::write(&mcp_config, mcp_json.to_string())
         .map_err(|e| exec_error(format!("cannot write MCP config: {e}")))?;
 
@@ -485,6 +697,8 @@ async fn run_harness(
         prompt_file: &prompt_file,
         mcp_config: &mcp_config,
         run_dir: &workspace.run_dir,
+        bin_dir: &workspace.bin_dir,
+        hard_timeout: config.budget.hard_timeout(),
         cwd: &workspace.harness_cwd,
         model: config.model.as_deref(),
         effort: config.effort,
@@ -498,6 +712,9 @@ async fn run_harness(
         if let Some(log) = std::env::var_os("AWRAP_FIXTURE_LOG").filter(|v| !v.is_empty()) {
             let _ = fixture::record_invocation(Path::new(&log), &plan);
         }
+    }
+    if let Some(sig) = signals.pending().await {
+        return Ok(StopCause::Signal { signal: sig });
     }
 
     let mut command = tokio::process::Command::new(&plan.program);
@@ -549,25 +766,20 @@ async fn run_harness(
     let (check_tx, mut check_rx) = mpsc::channel::<(ConnId, CheckOutcome)>(4);
     let (cancel_tx, cancel_rx) = watch::channel(false);
     let check_ctx = CheckContext {
-        mode: config.mode,
         run_dir: workspace.run_dir.clone(),
-        patch_tree: workspace.patch_tree.clone(),
-        gate_cwd: workspace.gate_cwd.clone(),
+        patch: workspace.patch.clone(),
+        content_gate_cwd: workspace.harness_cwd.clone(),
         gates: config.gates.clone(),
         kill_grace: config.kill_grace,
     };
     let mut check_tasks: Vec<JoinHandle<()>> = Vec::new();
     let mut pending: HashMap<ConnId, oneshot::Sender<Response>> = HashMap::new();
     let mut next_conn: ConnId = 0;
-    let mut state = State::new(config.mode.name(), config.budget);
+    let mut state = State::new(config.mode, config.budget);
     let hard_deadline = started + config.budget.hard_timeout();
     let mut accept_deadline: Option<Instant> = None;
     let mut harness_running = true;
     let mut killed_status = None;
-    let mut sigint = signal(SignalKind::interrupt())
-        .map_err(|e| exec_error(format!("cannot install SIGINT handler: {e}")))?;
-    let mut sigterm = signal(SignalKind::terminate())
-        .map_err(|e| exec_error(format!("cannot install SIGTERM handler: {e}")))?;
 
     let termination: Termination = loop {
         let event = tokio::select! {
@@ -600,8 +812,7 @@ async fn run_harness(
             _ = sleep_until(accept_deadline.unwrap_or(hard_deadline)), if accept_deadline.is_some() => {
                 Event::AcceptGraceExpired
             }
-            _ = sigint.recv() => Event::Signal(Sig::Int),
-            _ = sigterm.recv() => Event::Signal(Sig::Term),
+            sig = signals.recv() => Event::Signal(sig),
         };
         let (next, effects) = transition(state, event);
         state = next;
@@ -656,10 +867,12 @@ async fn run_harness(
             abort.abort();
         }
     }
+    reap_orphans(config.kill_grace).await;
 
+    let end = started.elapsed();
     report.attempts = state.attempts().to_vec();
     report.harness_exit_code = state.harness_exit_code().or(killed_status);
-    report.soft_budget_reached = state.soft_budget_reached(started.elapsed());
+    report.soft_budget_reached = state.final_soft_budget_reached(end);
 
     Ok(match termination {
         Termination::Accepted { candidate, .. } => {
@@ -682,9 +895,8 @@ mod tests {
 
     #[test]
     fn socket_path_stays_short() {
-        let (short, outside) = socket_path(Path::new("/w/.tmp/awrap-abc"), "abc");
-        assert_eq!(short, PathBuf::from("/w/.tmp/awrap-abc/submit.sock"));
-        assert!(!outside);
+        let (path, _) = socket_path(Path::new("/w/.tmp/awrap-abc"), "abc");
+        assert!(path.as_os_str().len() < MAX_SOCKET_PATH);
         let long_dir = PathBuf::from("/").join("x".repeat(120));
         let (path, outside) = socket_path(&long_dir, "abc");
         assert!(outside);
