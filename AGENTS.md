@@ -20,7 +20,8 @@
   combinations unrepresentable; validate input once, at the edge.
 - Return errors instead of panicking. Runtime code does not use `unwrap` or
   `expect` (tests may).
-- `unsafe` is limited to the `killpg` wrapper in `src/process.rs`.
+- `unsafe` is limited to two audited calls in `src/process.rs`: the
+  `killpg` wrapper and the Linux `prctl(PR_SET_CHILD_SUBREAPER)` call.
 - Children run in their own process group and their output goes to stderr;
   stdout carries only the accepted artifact.
 - Keep dependencies few and light.
