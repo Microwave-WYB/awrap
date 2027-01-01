@@ -143,15 +143,34 @@ pub fn remove_worktree(repo: &Path, worktree: &Path) -> Result<(), String> {
     removed
 }
 
-fn exclude_pattern(exclude: Option<&Path>) -> Option<String> {
-    exclude.map(|p| format!(":(exclude){}", p.to_string_lossy()))
+fn exclude_patterns(excludes: &[PathBuf]) -> Vec<String> {
+    excludes
+        .iter()
+        .map(|p| format!(":(exclude){}", p.to_string_lossy()))
+        .collect()
+}
+
+/// What a patch is measured against: a commit (worktree isolation) or a tree
+/// object snapshot (in-place isolation).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PatchBase {
+    Commit(String),
+    Tree(String),
+}
+
+impl PatchBase {
+    pub fn rev(&self) -> &str {
+        match self {
+            PatchBase::Commit(rev) | PatchBase::Tree(rev) => rev,
+        }
+    }
 }
 
 /// Record the current state of `repo`'s working tree, untracked
 /// (non-ignored) files included, as a tree object. Uses the private index
 /// `index`, seeded from the real one, so the repository's own index is never
 /// written.
-pub fn snapshot_tree(repo: &Path, index: &Path, exclude: Option<&Path>) -> Result<String, String> {
+pub fn snapshot_tree(repo: &Path, index: &Path, excludes: &[PathBuf]) -> Result<String, String> {
     let real = PathBuf::from(git_line(repo, None, &["rev-parse", "--git-path", "index"])?);
     let real = if real.is_absolute() {
         real
@@ -161,10 +180,10 @@ pub fn snapshot_tree(repo: &Path, index: &Path, exclude: Option<&Path>) -> Resul
     if real.is_file() {
         fs::copy(&real, index).map_err(|e| format!("cannot copy the git index: {e}"))?;
     }
-    let pattern = exclude_pattern(exclude);
+    let patterns = exclude_patterns(excludes);
     let mut add = vec!["add", "--all", "--", "."];
-    if let Some(pattern) = pattern.as_deref() {
-        add.push(pattern);
+    for pattern in &patterns {
+        add.push(pattern.as_str());
     }
     git_with_index(repo, Some(index), &add)?;
     git_line(repo, Some(index), &["write-tree"])
@@ -173,17 +192,17 @@ pub fn snapshot_tree(repo: &Path, index: &Path, exclude: Option<&Path>) -> Resul
 /// The changes in `tree` relative to `base` (a commit or tree), new
 /// untracked (non-ignored) files included, as a binary-safe patch. Uses the
 /// private index `index`, rebuilt from `base`, so commits the agent made
-/// stay in the patch and no real index is touched. `exclude` (relative to
-/// `tree`) is left out.
+/// stay in the patch and no real index is touched. `excludes` (relative to
+/// `tree`) are left out.
 pub fn export_patch(
     tree: &Path,
     base: &str,
     index: &Path,
-    exclude: Option<&Path>,
+    excludes: &[PathBuf],
 ) -> Result<Vec<u8>, String> {
     let _ = fs::remove_file(index);
     git_with_index(tree, Some(index), &["read-tree", base])?;
-    let pattern = exclude_pattern(exclude);
+    let patterns = exclude_patterns(excludes);
     let mut add = vec!["add", "--intent-to-add", "--", "."];
     let mut diff = vec![
         "diff",
@@ -191,40 +210,57 @@ pub fn export_patch(
         "--binary",
         "--no-color",
         "--no-ext-diff",
+        "--no-textconv",
+        "--src-prefix=a/",
+        "--dst-prefix=b/",
+        "--no-relative",
+        "--submodule=short",
         "--",
         ".",
     ];
-    if let Some(pattern) = pattern.as_deref() {
-        add.push(pattern);
-        diff.push(pattern);
+    for pattern in &patterns {
+        add.push(pattern.as_str());
+        diff.push(pattern.as_str());
     }
     git_with_index(tree, Some(index), &add)?;
     git_with_index(tree, Some(index), &diff)
 }
 
-/// Create a clean detached worktree at `verify` holding `base` (a commit or
-/// tree) and apply `patch` to it. The outer error means the verify tree could
-/// not be built; the inner one means the patch did not apply.
+/// Create a clean detached worktree at `verify` holding `base` and apply
+/// `patch` to it. For [`PatchBase::Commit`], `HEAD` in `verify` points at the
+/// base commit so `git diff HEAD` inside gates matches the patch base. The
+/// outer error means the verify tree could not be built; the inner one means
+/// the patch did not apply.
 pub fn prepare_verify_tree(
     repo: &Path,
     verify: &Path,
-    base: &str,
+    base: &PatchBase,
     patch: &Path,
 ) -> Result<Result<(), String>, String> {
     let path = verify.to_string_lossy();
-    git(
-        repo,
-        &[
-            "worktree",
-            "add",
-            "--quiet",
-            "--detach",
-            "--no-checkout",
-            &path,
-            "HEAD",
-        ],
-    )?;
-    git(verify, &["read-tree", "--reset", "-u", base])?;
+    match base {
+        PatchBase::Commit(rev) => {
+            git(
+                repo,
+                &["worktree", "add", "--quiet", "--detach", &path, rev],
+            )?;
+        }
+        PatchBase::Tree(rev) => {
+            git(
+                repo,
+                &[
+                    "worktree",
+                    "add",
+                    "--quiet",
+                    "--detach",
+                    "--no-checkout",
+                    &path,
+                    "HEAD",
+                ],
+            )?;
+            git(verify, &["read-tree", "--reset", "-u", rev])?;
+        }
+    }
     let patch = patch.to_string_lossy();
     Ok(git(
         verify,

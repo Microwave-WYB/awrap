@@ -11,12 +11,14 @@ fn cmd_harness_gets_prompt_on_stdin_and_runs_once() {
     let scratch = Scratch::new("cmd");
     let mut command = awrap_raw(&scratch);
     command.args([
+        "--harness",
+        "cmd",
         "--prompt",
         "Say hi.",
         "--gate",
         "nonempty",
         "test -s \"$AWRAP_CANDIDATE\"",
-        "--harness-cmd",
+        "--",
         "sh",
         "-c",
         "cat > \"$FIXTURE_OUT/prompt.txt\"; echo noise; printf cmd-out > \"$AWRAP_OUT\"",
@@ -34,6 +36,8 @@ fn cmd_harness_gets_prompt_on_stdin_and_runs_once() {
     let trace = scratch.path("trace.json");
     let mut command = awrap_raw(&scratch);
     command.args([
+        "--harness",
+        "cmd",
         "--prompt",
         "Say hi.",
         "--gate",
@@ -41,7 +45,7 @@ fn cmd_harness_gets_prompt_on_stdin_and_runs_once() {
         "false",
         "--trace",
         trace.to_str().unwrap(),
-        "--harness-cmd",
+        "--",
         "sh",
         "-c",
         "printf x > \"$AWRAP_OUT\"",
@@ -55,7 +59,16 @@ fn cmd_harness_gets_prompt_on_stdin_and_runs_once() {
 
     // Exiting without output is exit 4.
     let mut command = awrap_raw(&scratch);
-    command.args(["--prompt", "Say hi.", "--harness-cmd", "sh", "-c", "exit 5"]);
+    command.args([
+        "--harness",
+        "cmd",
+        "--prompt",
+        "Say hi.",
+        "--",
+        "sh",
+        "-c",
+        "exit 5",
+    ]);
     let outcome = run(command, TIMEOUT);
     assert_eq!(outcome.code, Some(4));
     assert!(outcome.stdout.is_empty());
@@ -186,5 +199,182 @@ fn agy_acp_handshake_repair_and_close() {
         fs::read_to_string(&events)
             .unwrap()
             .contains("\"sessionUpdate\":\"tool_call\"")
+    );
+}
+
+#[test]
+fn agy_set_config_option_error_exits_1() {
+    let scratch = Scratch::new("agy-config-err");
+    let mock = r#"#!/bin/sh
+set -u
+while IFS= read -r line; do
+  id=$(printf '%s\n' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1,"agentCapabilities":{}}}\n' "$id" ;;
+    *'"method":"session/new"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"s1"}}\n' "$id" ;;
+    *'"method":"session/set_config_option"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32602,"message":"Thinking level xhigh not offered"}}\n' "$id" ;;
+  esac
+done
+"#;
+    let agy = scratch.executable("agy", mock);
+    let mut command = awrap_raw(&scratch);
+    command.env("AWRAP_AGY_BIN", &agy).args([
+        "--harness",
+        "agy",
+        "--effort",
+        "xhigh",
+        "--prompt",
+        "hi",
+    ]);
+    let outcome = run(command, TIMEOUT);
+    assert_eq!(outcome.code, Some(1));
+    assert!(outcome.stdout.is_empty());
+    assert!(
+        outcome.stderr.contains("cannot set thought_level"),
+        "{}",
+        outcome.stderr
+    );
+}
+
+#[test]
+fn pi_mcp_config_creates_and_cleans_temp_agent_dir_and_passes_extra_args() {
+    let scratch = Scratch::new("pi-mcp");
+    let host_agent = scratch.path("host-pi-agent");
+    fs::create_dir_all(&host_agent).unwrap();
+    fs::write(host_agent.join("auth.json"), r#"{"token":"ok"}"#).unwrap();
+    fs::write(host_agent.join("settings.json"), r#"{"skip":true}"#).unwrap();
+
+    let mcp_file = scratch.path("mcp.json");
+    fs::write(
+        &mcp_file,
+        r#"{"mcpServers":{"tools":{"command":"echo","args":["hi"]}}}"#,
+    )
+    .unwrap();
+
+    let mock_pi = r#"#!/bin/sh
+set -u
+printf '%s\n' "$@" > "$FIXTURE_OUT/pi-argv.txt"
+prev=""
+for a in "$@"; do
+  if [ "$prev" = "--agent-dir" ]; then
+    printf '%s' "$a" > "$FIXTURE_OUT/agent-dir.txt"
+    cp "$a/mcp.json" "$FIXTURE_OUT/captured-mcp.json"
+    [ -L "$a/auth.json" ] && touch "$FIXTURE_OUT/auth-linked"
+    [ -e "$a/settings.json" ] && touch "$FIXTURE_OUT/settings-leaked"
+  fi
+  prev="$a"
+done
+while IFS= read -r line; do
+  case "$line" in
+    *'"type":"get_state"'*)
+      printf '{"id":"awrap-0","type":"response","command":"get_state","success":true,"data":{"sessionId":"p1","model":{"provider":"p","id":"m"}}}\n' ;;
+    *'"type":"prompt"'*)
+      printf 'ok\n' > "$AWRAP_OUT"
+      printf '{"type":"agent_settled","aborted":false}\n'
+      exit 0 ;;
+  esac
+done
+"#;
+    let pi_bin = scratch.executable("pi", mock_pi);
+
+    // Without --mcp-config: minimal args, no --agent-dir, passthrough works.
+    let mut command = awrap_raw(&scratch);
+    command
+        .env("AWRAP_PI_BIN", &pi_bin)
+        .env("PI_CODING_AGENT_DIR", &host_agent)
+        .args([
+            "--harness",
+            "pi",
+            "--prompt",
+            "hi",
+            "--",
+            "--no-approve",
+            "--no-extensions",
+        ]);
+    let outcome = run(command, TIMEOUT);
+    assert_eq!(outcome.code, Some(0));
+    let argv = fs::read_to_string(scratch.path("pi-argv.txt")).unwrap();
+    let args: Vec<&str> = argv.lines().collect();
+    assert_eq!(args, ["--mode", "rpc", "--no-approve", "--no-extensions"]);
+    assert!(!scratch.path("agent-dir.txt").exists());
+
+    // With --mcp-config: creates temp --agent-dir, links auth.json only, cleans up.
+    let mut command = awrap_raw(&scratch);
+    command
+        .env("AWRAP_PI_BIN", &pi_bin)
+        .env("PI_CODING_AGENT_DIR", &host_agent)
+        .args([
+            "--harness",
+            "pi",
+            "--mcp-config",
+            mcp_file.to_str().unwrap(),
+            "--prompt",
+            "hi",
+        ]);
+    let outcome = run(command, TIMEOUT);
+    assert_eq!(outcome.code, Some(0));
+    assert!(scratch.path("auth-linked").exists());
+    assert!(!scratch.path("settings-leaked").exists());
+    let agent_dir = fs::read_to_string(scratch.path("agent-dir.txt")).unwrap();
+    assert!(
+        !std::path::Path::new(&agent_dir).exists(),
+        "temp agent-dir leaked: {agent_dir}"
+    );
+    let mcp = read_json(&scratch.path("captured-mcp.json"));
+    assert_eq!(mcp["mcpServers"]["tools"]["exposure"], "direct");
+    assert_eq!(mcp["mcpServers"]["tools"]["timeout"], 3600);
+}
+
+#[test]
+fn generic_acp_harness_passes_mcp_servers_in_session_new() {
+    let scratch = Scratch::new("generic-acp");
+    let mcp_file = scratch.path("mcp.json");
+    fs::write(
+        &mcp_file,
+        r#"{"mcpServers":{"docs":{"url":"https://example.com/mcp"}}}"#,
+    )
+    .unwrap();
+    let mock_acp = r#"#!/bin/sh
+set -u
+while IFS= read -r line; do
+  id=$(printf '%s\n' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1}}\n' "$id" ;;
+    *'"method":"session/new"'*)
+      printf '%s\n' "$line" > "$FIXTURE_OUT/session-new.json"
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"gen-1"}}\n' "$id" ;;
+    *'"method":"session/prompt"'*)
+      printf 'acp-ok\n' > "$AWRAP_OUT"
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$id" ;;
+    *'"method":"session/close"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{}}\n' "$id" ;;
+  esac
+done
+"#;
+    let acp_bin = scratch.executable("my-acp", mock_acp);
+    let mut command = awrap_raw(&scratch);
+    command.args([
+        "--harness",
+        "acp",
+        "--mcp-config",
+        mcp_file.to_str().unwrap(),
+        "--prompt",
+        "hi",
+        "--",
+        acp_bin.to_str().unwrap(),
+    ]);
+    let outcome = run(command, TIMEOUT);
+    assert_eq!(outcome.code, Some(0));
+    assert_eq!(outcome.stdout_text(), "acp-ok\n");
+    let new_req = read_json(&scratch.path("session-new.json"));
+    assert_eq!(new_req["params"]["mcpServers"][0]["type"], "http");
+    assert_eq!(new_req["params"]["mcpServers"][0]["name"], "docs");
+    assert_eq!(
+        new_req["params"]["mcpServers"][0]["url"],
+        "https://example.com/mcp"
     );
 }

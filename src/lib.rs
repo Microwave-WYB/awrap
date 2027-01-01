@@ -11,6 +11,7 @@ pub mod config;
 pub mod delivery;
 pub mod gate;
 pub mod harness;
+pub mod mcp;
 pub mod process;
 pub mod runner;
 pub mod state;

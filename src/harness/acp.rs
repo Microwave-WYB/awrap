@@ -1,10 +1,16 @@
-//! `agy acp --stdio`: the Agent Client Protocol (JSON-RPC 2.0 over stdio).
+//! Agent Client Protocol (ACP) driver over stdio JSON-RPC 2.0.
+//!
+//! Built-in preset `agy` launches `agy acp --stdio --dangerously-skip-permissions`
+//! plus any trailing extra args. The generic `acp` harness runs any command
+//! speaking ACP over stdio (for example `claude-agent-acp`, `codex-acp`,
+//! `gemini --acp`, `opencode acp`).
 //!
 //! The handshake is strictly sequential: `initialize`, then (after its
-//! response) `session/new`, then optional `session/set_config_option` calls
-//! for model and thought level, then `session/prompt`. The response to a
-//! `session/prompt` ends the turn. Permission requests are granted with the
-//! first allow option. The native conversation is kept.
+//! response) `session/new` (carrying `mcpServers`), then optional
+//! `session/set_config_option` calls for `model` and `thought_level`, then
+//! `session/prompt`. The response to `session/prompt` ends the turn.
+//! Permission requests are granted with the first allow option, or answered
+//! with `cancelled` when none is offered.
 
 use std::path::Path;
 
@@ -13,14 +19,26 @@ use serde_json::{Value, json};
 use super::{LaunchContext, LaunchPlan, Output, SessionInfo, base_env, base_env_remove, text_line};
 use crate::config::Effort;
 
-pub fn plan(ctx: &LaunchContext<'_>) -> LaunchPlan {
+pub fn plan_agy(extra_args: &[String], ctx: &LaunchContext<'_>) -> LaunchPlan {
+    let mut args: Vec<std::ffi::OsString> = vec![
+        "acp".into(),
+        "--stdio".into(),
+        "--dangerously-skip-permissions".into(),
+    ];
+    args.extend(extra_args.iter().map(Into::into));
     LaunchPlan {
         program: ctx.host.agy_bin.clone().unwrap_or_else(|| "agy".into()),
-        args: vec![
-            "acp".into(),
-            "--stdio".into(),
-            "--dangerously-skip-permissions".into(),
-        ],
+        args,
+        env: base_env(ctx),
+        env_remove: base_env_remove(),
+        cwd: ctx.cwd.to_path_buf(),
+    }
+}
+
+pub fn plan_cmd(program: &str, args: &[String], ctx: &LaunchContext<'_>) -> LaunchPlan {
+    LaunchPlan {
+        program: program.into(),
+        args: args.iter().map(Into::into).collect(),
         env: base_env(ctx),
         env_remove: base_env_remove(),
         cwd: ctx.cwd.to_path_buf(),
@@ -29,8 +47,6 @@ pub fn plan(ctx: &LaunchContext<'_>) -> LaunchPlan {
 
 /// JSON-RPC "method not found".
 const METHOD_NOT_FOUND: i64 = -32601;
-/// Reply code when a permission request offers no allow option.
-const NO_ALLOW_OPTION: i64 = -32000;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Phase {
@@ -45,8 +61,11 @@ enum Phase {
 /// Encoder and decoder for the ACP client side.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AcpCodec {
+    /// Prefix of log lines (`"agy"` or `"acp"`).
+    label: &'static str,
     cwd: String,
     model: Option<String>,
+    mcp_servers: Value,
     phase: Phase,
     next_id: u64,
     session_id: Option<String>,
@@ -59,7 +78,13 @@ pub struct AcpCodec {
 }
 
 impl AcpCodec {
-    pub fn new(cwd: &Path, model: Option<&str>, effort: Option<Effort>) -> Self {
+    pub fn new(
+        label: &'static str,
+        cwd: &Path,
+        model: Option<&str>,
+        effort: Option<Effort>,
+        mcp_servers: Value,
+    ) -> Self {
         let mut config = Vec::new();
         if let Some(model) = model {
             config.push(("model", model.to_string()));
@@ -68,8 +93,10 @@ impl AcpCodec {
             config.push(("thought_level", effort.as_str().to_string()));
         }
         Self {
+            label,
             cwd: cwd.to_string_lossy().into_owned(),
             model: model.map(str::to_string),
+            mcp_servers,
             phase: Phase::Idle,
             next_id: 1,
             session_id: None,
@@ -170,7 +197,11 @@ impl AcpCodec {
             let text = String::from_utf8_lossy(line);
             return match text.trim() {
                 "" => vec![],
-                text => vec![Output::Log(format!("[agy] {}", super::short(text, 400)))],
+                text => vec![Output::Log(format!(
+                    "[{}] {}",
+                    self.label,
+                    super::short(text, 400)
+                ))],
             };
         };
         match (value.get("method"), value.get("id")) {
@@ -207,7 +238,7 @@ impl AcpCodec {
                 None => json!({
                     "jsonrpc": "2.0",
                     "id": id,
-                    "error": {"code": NO_ALLOW_OPTION, "message": "awrap: no allow option offered"},
+                    "result": {"outcome": {"outcome": "cancelled"}},
                 }),
             }
         } else {
@@ -264,10 +295,15 @@ impl AcpCodec {
         });
         match self.phase.clone() {
             Phase::Initializing { id: want } if want == id => match error {
-                Some(error) => vec![Output::Fatal(format!("agy initialize failed: {error}"))],
+                Some(error) => vec![Output::Fatal(format!(
+                    "{} initialize failed: {error}",
+                    self.label
+                ))],
                 None => {
-                    let (id, out) =
-                        self.request("session/new", json!({"cwd": self.cwd, "mcpServers": []}));
+                    let (id, out) = self.request(
+                        "session/new",
+                        json!({"cwd": self.cwd, "mcpServers": self.mcp_servers}),
+                    );
                     self.phase = Phase::CreatingSession { id };
                     vec![out]
                 }
@@ -276,16 +312,21 @@ impl AcpCodec {
                 let session = value["result"]["sessionId"].as_str().map(str::to_string);
                 match (error, session) {
                     (Some(error), _) => {
-                        vec![Output::Fatal(format!("agy session/new failed: {error}"))]
+                        vec![Output::Fatal(format!(
+                            "{} session/new failed: {error}",
+                            self.label
+                        ))]
                     }
-                    (None, None) => vec![Output::Fatal(
-                        "agy session/new returned no sessionId".into(),
-                    )],
+                    (None, None) => vec![Output::Fatal(format!(
+                        "{} session/new returned no sessionId",
+                        self.label
+                    ))],
                     (None, Some(session)) => {
                         self.session_id = Some(session.clone());
                         let mut out = vec![
                             Output::Log(format!(
-                                "[agy] session {session}, model {}",
+                                "[{}] session {session}, model {}",
+                                self.label,
                                 self.model.as_deref().unwrap_or("default")
                             )),
                             Output::Session(SessionInfo {
@@ -299,7 +340,10 @@ impl AcpCodec {
                 }
             }
             Phase::Configuring { id: want, option } if want == id => match error {
-                Some(error) => vec![Output::Fatal(format!("agy cannot set {option}: {error}"))],
+                Some(error) => vec![Output::Fatal(format!(
+                    "{} cannot set {option}: {error}",
+                    self.label
+                ))],
                 None => self.advance(),
             },
             Phase::Prompting { id: want } if want == id => {
@@ -312,7 +356,8 @@ impl AcpCodec {
                 });
                 if let Some(error) = &error {
                     out.push(Output::Log(format!(
-                        "awrap: agy turn ended with error: {error}"
+                        "awrap: {} turn ended with error: {error}",
+                        self.label
                     )));
                 }
                 out.push(Output::TurnEnded { error });
@@ -351,25 +396,41 @@ mod tests {
     }
 
     #[test]
-    fn plan_runs_acp_over_stdio() {
+    fn plan_runs_agy_and_generic_acp_over_stdio() {
         let fixture = Fixture::new(HostEnv::default());
-        let plan = plan(&fixture.ctx(false));
+        let plan = plan_agy(&["--sandbox".into()], &fixture.ctx(false));
         assert_eq!(plan.program, "agy");
         assert_eq!(
             plan.args_lossy(),
-            ["acp", "--stdio", "--dangerously-skip-permissions"]
+            [
+                "acp",
+                "--stdio",
+                "--dangerously-skip-permissions",
+                "--sandbox"
+            ]
         );
         let host = HostEnv {
             agy_bin: Some("/mock/agy".into()),
             ..HostEnv::default()
         };
         let fixture = Fixture::new(host);
-        assert_eq!(super::plan(&fixture.ctx(false)).program, "/mock/agy");
+        assert_eq!(plan_agy(&[], &fixture.ctx(false)).program, "/mock/agy");
+
+        let generic = plan_cmd("claude-agent-acp", &["--fast".into()], &fixture.ctx(false));
+        assert_eq!(generic.program, "claude-agent-acp");
+        assert_eq!(generic.args_lossy(), ["--fast"]);
     }
 
     #[test]
-    fn handshake_is_sequential_and_configures_before_prompting() {
-        let mut codec = AcpCodec::new(Path::new("/w"), Some("m1"), Some(Effort::High));
+    fn handshake_is_sequential_and_passes_mcp_servers() {
+        let servers = json!([{"name": "fs", "command": "npx", "args": [], "env": []}]);
+        let mut codec = AcpCodec::new(
+            "acp",
+            Path::new("/w"),
+            Some("m1"),
+            Some(Effort::High),
+            servers.clone(),
+        );
         let init = one(&codec.start("hello"));
         assert_eq!(init["method"], "initialize");
         assert_eq!(init["id"], 1);
@@ -382,14 +443,14 @@ mod tests {
         assert_eq!(new["method"], "session/new");
         assert_eq!(new["id"], 2);
         assert_eq!(new["params"]["cwd"], "/w");
-        assert_eq!(new["params"]["mcpServers"], json!([]));
+        assert_eq!(new["params"]["mcpServers"], servers);
 
         let out = codec.on_line(&result(2, json!({"sessionId": "S"})));
         assert!(out.contains(&Output::Session(SessionInfo {
             id: Some("S".into()),
             file: None
         })));
-        assert!(out.contains(&Output::Log("[agy] session S, model m1".into())));
+        assert!(out.contains(&Output::Log("[acp] session S, model m1".into())));
         let model = one(&out);
         assert_eq!(model["method"], "session/set_config_option");
         assert_eq!(
@@ -417,7 +478,7 @@ mod tests {
 
     #[test]
     fn prompt_response_ends_turn_and_retry_prompts_again() {
-        let mut codec = AcpCodec::new(Path::new("/w"), None, None);
+        let mut codec = AcpCodec::new("agy", Path::new("/w"), None, None, json!([]));
         let id = ready(&mut codec);
         assert_eq!(id, 3);
         let out = codec.on_line(&result(3, json!({"stopReason": "end_turn"})));
@@ -433,8 +494,8 @@ mod tests {
     }
 
     #[test]
-    fn handshake_errors_are_fatal() {
-        let mut codec = AcpCodec::new(Path::new("/w"), None, None);
+    fn handshake_and_config_errors_are_fatal() {
+        let mut codec = AcpCodec::new("agy", Path::new("/w"), None, None, json!([]));
         codec.start("x");
         let out = codec.on_line(
             br#"{"jsonrpc":"2.0","id":1,"error":{"code":-32000,"message":"Authentication required"}}"#,
@@ -445,11 +506,32 @@ mod tests {
                 "agy initialize failed: Authentication required".into()
             )]
         );
+
+        let mut codec = AcpCodec::new(
+            "agy",
+            Path::new("/w"),
+            Some("m1"),
+            Some(Effort::Xhigh),
+            json!([]),
+        );
+        codec.start("x");
+        codec.on_line(&result(1, json!({})));
+        codec.on_line(&result(2, json!({"sessionId": "S"})));
+        codec.on_line(&result(3, json!({})));
+        let out = codec.on_line(
+            br#"{"jsonrpc":"2.0","id":4,"error":{"code":-32602,"message":"not offered"}}"#,
+        );
+        assert_eq!(
+            out,
+            vec![Output::Fatal(
+                "agy cannot set thought_level: not offered".into()
+            )]
+        );
     }
 
     #[test]
-    fn permission_requests_pick_first_allow_option() {
-        let mut codec = AcpCodec::new(Path::new("/w"), None, None);
+    fn permission_requests_pick_allow_or_cancel() {
+        let mut codec = AcpCodec::new("agy", Path::new("/w"), None, None, json!([]));
         ready(&mut codec);
         let request = br#"{"jsonrpc":"2.0","id":"p1","method":"session/request_permission","params":{"sessionId":"S","toolCall":{},"options":[{"optionId":"no","kind":"reject_once"},{"optionId":"yes","kind":"allow_once"},{"optionId":"always","kind":"allow_always"}]}}"#;
         let reply = one(&codec.on_line(request));
@@ -462,7 +544,7 @@ mod tests {
         let request = br#"{"jsonrpc":"2.0","id":7,"method":"session/request_permission","params":{"options":[{"optionId":"no","kind":"reject_once"}]}}"#;
         let reply = one(&codec.on_line(request));
         assert_eq!(reply["id"], 7);
-        assert_eq!(reply["error"]["code"], NO_ALLOW_OPTION);
+        assert_eq!(reply["result"]["outcome"], json!({"outcome": "cancelled"}));
 
         let reply =
             one(&codec
@@ -472,7 +554,7 @@ mod tests {
 
     #[test]
     fn updates_become_short_progress_lines() {
-        let mut codec = AcpCodec::new(Path::new("/w"), None, None);
+        let mut codec = AcpCodec::new("agy", Path::new("/w"), None, None, json!([]));
         ready(&mut codec);
         let chunk = |t: &str| {
             serde_json::to_vec(&json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"S","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":t}}}})).unwrap()
@@ -495,7 +577,7 @@ mod tests {
 
     #[test]
     fn close_cancels_running_turn_and_closes_session() {
-        let mut codec = AcpCodec::new(Path::new("/w"), None, None);
+        let mut codec = AcpCodec::new("agy", Path::new("/w"), None, None, json!([]));
         ready(&mut codec);
         let out = sent(&codec.close());
         assert_eq!(out.len(), 2);
@@ -504,7 +586,7 @@ mod tests {
         assert_eq!(out[1]["method"], "session/close");
         assert_eq!(out[1]["params"]["sessionId"], "S");
 
-        let mut idle = AcpCodec::new(Path::new("/w"), None, None);
+        let mut idle = AcpCodec::new("agy", Path::new("/w"), None, None, json!([]));
         ready(&mut idle);
         idle.on_line(&result(3, json!({"stopReason": "end_turn"})));
         let out = sent(&idle.close());

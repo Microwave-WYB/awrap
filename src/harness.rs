@@ -6,7 +6,7 @@
 //! high-level requests, and it answers with [`Output`] values (bytes to
 //! write, session details, turn ends, progress lines for stderr).
 
-pub mod agy;
+pub mod acp;
 pub mod cmd;
 pub mod fixture;
 pub mod pi;
@@ -14,7 +14,10 @@ pub mod pi;
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 
+use serde_json::json;
+
 use crate::config::{DeliveryMode, Effort, HarnessConfig};
+use crate::mcp::McpConfig;
 use crate::state::Caps;
 
 /// Git variables that would redirect git commands to another repository.
@@ -56,6 +59,12 @@ pub struct LaunchContext<'a> {
     pub effort: Option<Effort>,
     /// Absolute native session directory, if requested.
     pub session_dir: Option<&'a Path>,
+    /// Temporary `--agent-dir` created for `pi` only when `--mcp-config` is set.
+    pub pi_agent_dir: Option<&'a Path>,
+    /// Validated MCP servers config, if `--mcp-config` was passed.
+    pub mcp: Option<&'a McpConfig>,
+    /// Absolute path to `--mcp-config`, passed as `AWRAP_MCP_CONFIG` to `fixture`.
+    pub mcp_config_path: Option<&'a Path>,
     pub host: &'a HostEnv,
 }
 
@@ -114,8 +123,8 @@ pub enum Output {
 pub enum Codec {
     /// `pi --mode rpc` and the fixture harness.
     Pi(pi::PiCodec),
-    /// `agy acp` (Agent Client Protocol).
-    Acp(agy::AcpCodec),
+    /// `agy acp` and generic ACP stdio harnesses.
+    Acp(acp::AcpCodec),
     /// A command that gets the prompt on stdin and runs one turn.
     OneShot,
 }
@@ -251,7 +260,7 @@ pub fn instructions(mode: DeliveryMode, out: Option<&Path>, continuable: bool) -
             "Write the final artifact to the file at $AWRAP_OUT ({}). The whole file content is the artifact.",
             out.display()
         ),
-        _ => "Make your changes to the files in the current working directory. awrap exports them as a patch against the starting commit.".to_string(),
+        _ => "Make your changes to the files in the current working directory. awrap exports them as a patch against the starting snapshot.".to_string(),
     };
     let after = if continuable {
         "When you end your turn, awrap runs the acceptance gates. If a gate fails, awrap sends you its output in this session; fix the problem and end your turn again. When a message contains [SOFT BUDGET], stop exploring and finish your best candidate."
@@ -288,15 +297,37 @@ pub fn retry_hint(mode: DeliveryMode, out: Option<&Path>) -> String {
 
 /// Build the launch plan and codec for `harness`.
 pub fn plan(harness: &HarnessConfig, ctx: &LaunchContext<'_>) -> (LaunchPlan, Codec) {
+    let mcp_servers = ctx
+        .mcp
+        .map(McpConfig::to_acp_json)
+        .unwrap_or_else(|| json!([]));
     match harness {
         HarnessConfig::Fixture { script } => (
             fixture::plan(script, ctx),
             Codec::Pi(pi::PiCodec::new("fixture")),
         ),
-        HarnessConfig::Pi => (pi::plan(ctx), Codec::Pi(pi::PiCodec::new("pi"))),
-        HarnessConfig::Agy => (
-            agy::plan(ctx),
-            Codec::Acp(agy::AcpCodec::new(ctx.cwd, ctx.model, ctx.effort)),
+        HarnessConfig::Pi { extra_args } => {
+            (pi::plan(extra_args, ctx), Codec::Pi(pi::PiCodec::new("pi")))
+        }
+        HarnessConfig::Agy { extra_args } => (
+            acp::plan_agy(extra_args, ctx),
+            Codec::Acp(acp::AcpCodec::new(
+                "agy",
+                ctx.cwd,
+                ctx.model,
+                ctx.effort,
+                mcp_servers,
+            )),
+        ),
+        HarnessConfig::Acp { program, args } => (
+            acp::plan_cmd(program, args, ctx),
+            Codec::Acp(acp::AcpCodec::new(
+                "acp",
+                ctx.cwd,
+                ctx.model,
+                ctx.effort,
+                mcp_servers,
+            )),
         ),
         HarnessConfig::Cmd { program, args } => (cmd::plan(program, args, ctx), Codec::OneShot),
     }
@@ -338,6 +369,9 @@ pub(crate) mod test_support {
                 model: Some("provider/model"),
                 effort: Some(Effort::High),
                 session_dir: Some(&self.session_dir),
+                pi_agent_dir: None,
+                mcp: None,
+                mcp_config_path: None,
                 host: &self.host,
             }
         }

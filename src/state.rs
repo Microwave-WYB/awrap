@@ -152,7 +152,8 @@ pub struct AttemptRecord {
     pub attempt: u32,
     pub elapsed_ms: u64,
     pub result: AttemptResult,
-    pub accepted: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub turn_error: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub message: Option<String>,
     pub gates: Vec<GateResult>,
@@ -197,15 +198,34 @@ enum HarnessState {
     Exited { code: Option<i32> },
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum Phase {
     /// A turn is running.
     Working,
     /// The output of attempt `attempt` is being checked.
     Checking {
         attempt: u32,
+        turn_error: Option<String>,
     },
     Stopped,
+}
+
+/// Soft budget progression. Makes "steered without reaching budget" unrepresentable.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SoftBudgetState {
+    Untriggered,
+    Reached,
+    Steered,
+}
+
+impl SoftBudgetState {
+    pub fn reached(self) -> bool {
+        !matches!(self, SoftBudgetState::Untriggered)
+    }
+
+    pub fn steered(self) -> bool {
+        matches!(self, SoftBudgetState::Steered)
+    }
 }
 
 pub const SOFT_BUDGET_STEER: &str = "[SOFT BUDGET] awrap's soft time budget is used up. Stop exploring, finish your best candidate now, and end your turn.";
@@ -220,8 +240,7 @@ pub struct State {
     harness: HarnessState,
     attempts: Vec<AttemptRecord>,
     produced_candidate: bool,
-    soft_budget_reached: bool,
-    soft_steer_sent: bool,
+    soft_budget: SoftBudgetState,
 }
 
 impl State {
@@ -234,8 +253,7 @@ impl State {
             harness: HarnessState::Running,
             attempts: Vec::new(),
             produced_candidate: false,
-            soft_budget_reached: false,
-            soft_steer_sent: false,
+            soft_budget: SoftBudgetState::Untriggered,
         }
     }
 
@@ -250,12 +268,16 @@ impl State {
         }
     }
 
+    pub fn soft_budget(&self) -> SoftBudgetState {
+        self.soft_budget
+    }
+
     pub fn soft_budget_reached(&self) -> bool {
-        self.soft_budget_reached
+        self.soft_budget.reached()
     }
 
     pub fn soft_steer_sent(&self) -> bool {
-        self.soft_steer_sent
+        self.soft_budget.steered()
     }
 
     fn used(&self) -> u32 {
@@ -271,9 +293,12 @@ impl State {
         (self, vec![Effect::Stop(termination)])
     }
 
-    fn begin_check(mut self) -> (State, Vec<Effect>) {
+    fn begin_check(mut self, turn_error: Option<String>) -> (State, Vec<Effect>) {
         let attempt = self.used().saturating_add(1);
-        self.phase = Phase::Checking { attempt };
+        self.phase = Phase::Checking {
+            attempt,
+            turn_error,
+        };
         (self, vec![Effect::Check { attempt }])
     }
 
@@ -288,7 +313,13 @@ impl State {
         self.stop(Termination::Failed(failure))
     }
 
-    fn record(&mut self, attempt: u32, elapsed: Duration, outcome: &CheckOutcome) {
+    fn record(
+        &mut self,
+        attempt: u32,
+        turn_error: Option<String>,
+        elapsed: Duration,
+        outcome: &CheckOutcome,
+    ) {
         let (result, message, gates) = match outcome {
             CheckOutcome::NoCandidate(message) => {
                 (AttemptResult::NoCandidate, Some(message.clone()), vec![])
@@ -309,7 +340,7 @@ impl State {
             attempt,
             elapsed_ms: u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX),
             result,
-            accepted: result == AttemptResult::Accepted,
+            turn_error,
             message,
             gates,
         });
@@ -318,10 +349,11 @@ impl State {
     fn evaluate(
         mut self,
         attempt: u32,
+        turn_error: Option<String>,
         outcome: CheckOutcome,
         elapsed: Duration,
     ) -> (State, Vec<Effect>) {
-        self.record(attempt, elapsed, &outcome);
+        self.record(attempt, turn_error.clone(), elapsed, &outcome);
         let problem = match outcome {
             CheckOutcome::Error(message) => {
                 return self.stop(Termination::Failed(Failure::Exec(message)));
@@ -333,11 +365,16 @@ impl State {
                     Some(gate) => describe_gate_failure(&gate),
                 }
             }
-            CheckOutcome::NoCandidate(message) => message,
+            CheckOutcome::NoCandidate(message) => {
+                if let Some(err) = turn_error {
+                    return self.stop(Termination::Failed(Failure::Exec(err)));
+                }
+                message
+            }
         };
         let remaining = self.remaining();
-        if remaining <= 1 {
-            self.soft_budget_reached = true;
+        if remaining <= 1 && self.soft_budget == SoftBudgetState::Untriggered {
+            self.soft_budget = SoftBudgetState::Reached;
         }
         let can_continue = self.caps.continuable && matches!(self.harness, HarnessState::Running);
         if remaining == 0 || !can_continue {
@@ -349,7 +386,7 @@ impl State {
             remaining,
             self.max_attempts.get(),
             &self.retry_hint,
-            self.soft_budget_reached,
+            self.soft_budget.reached(),
         );
         self.phase = Phase::Working;
         (self, vec![Effect::SendPrompt(feedback)])
@@ -404,19 +441,22 @@ pub fn transition(state: State, event: Event) -> (State, Vec<Effect>) {
         Event::ProtocolFailed(message) => state.stop(Termination::Failed(Failure::Exec(message))),
         Event::SoftTimeout => {
             let mut state = state;
-            state.soft_budget_reached = true;
+            if state.soft_budget == SoftBudgetState::Untriggered {
+                state.soft_budget = SoftBudgetState::Reached;
+            }
             let steer = state.phase == Phase::Working
                 && state.caps.steerable
-                && state.harness == HarnessState::Running;
+                && state.harness == HarnessState::Running
+                && state.soft_budget != SoftBudgetState::Steered;
             if steer {
-                state.soft_steer_sent = true;
+                state.soft_budget = SoftBudgetState::Steered;
                 (state, vec![Effect::Steer(SOFT_BUDGET_STEER.to_string())])
             } else {
                 (state, vec![])
             }
         }
-        Event::TurnEnded { .. } => match state.phase {
-            Phase::Working => state.begin_check(),
+        Event::TurnEnded { error } => match state.phase {
+            Phase::Working => state.begin_check(error),
             _ => (state, vec![]),
         },
         Event::HarnessExited { code } => {
@@ -424,7 +464,7 @@ pub fn transition(state: State, event: Event) -> (State, Vec<Effect>) {
             state.harness = HarnessState::Exited { code };
             match state.phase {
                 // A one-shot harness ends its only turn by exiting.
-                Phase::Working if !state.caps.continuable => state.begin_check(),
+                Phase::Working if !state.caps.continuable => state.begin_check(None),
                 Phase::Working => state.stop(Termination::Failed(Failure::NoOutput {
                     harness_exit_code: code,
                 })),
@@ -432,7 +472,13 @@ pub fn transition(state: State, event: Event) -> (State, Vec<Effect>) {
             }
         }
         Event::Checked { outcome, elapsed } => match state.phase {
-            Phase::Checking { attempt } => state.evaluate(attempt, outcome, elapsed),
+            Phase::Checking {
+                attempt,
+                ref turn_error,
+            } => {
+                let turn_error = turn_error.clone();
+                state.evaluate(attempt, turn_error, outcome, elapsed)
+            }
             _ => (state, vec![]),
         },
     }
@@ -502,7 +548,64 @@ mod tests {
         );
         assert!(!s.soft_budget_reached());
         assert_eq!(s.attempts().len(), 1);
-        assert!(s.attempts()[0].accepted);
+        assert_eq!(s.attempts()[0].result, AttemptResult::Accepted);
+    }
+
+    #[test]
+    fn turn_error_without_candidate_stops_as_exec_error() {
+        let s = state(RPC, 3);
+        let (s, effects) = transition(
+            s,
+            Event::TurnEnded {
+                error: Some("no model available".into()),
+            },
+        );
+        assert_eq!(effects, vec![Effect::Check { attempt: 1 }]);
+        let (s, effects) = transition(s, missing());
+        assert_eq!(
+            effects,
+            vec![Effect::Stop(Termination::Failed(Failure::Exec(
+                "no model available".into()
+            )))]
+        );
+        assert_eq!(s.attempts().len(), 1);
+        assert_eq!(
+            s.attempts()[0].turn_error.as_deref(),
+            Some("no model available")
+        );
+        assert_eq!(s.attempts()[0].result, AttemptResult::NoCandidate);
+    }
+
+    #[test]
+    fn turn_error_with_candidate_still_runs_gates() {
+        let s = state(RPC, 3);
+        let (s, _) = transition(
+            s,
+            Event::TurnEnded {
+                error: Some("529 overloaded".into()),
+            },
+        );
+        let (s, effects) = transition(s, checked(0));
+        assert!(matches!(
+            effects.as_slice(),
+            [Effect::Stop(Termination::Accepted { attempt: 1, .. })]
+        ));
+        assert_eq!(
+            s.attempts()[0].turn_error.as_deref(),
+            Some("529 overloaded")
+        );
+    }
+
+    #[test]
+    fn soft_budget_does_not_downgrade_steered() {
+        let s = state(RPC, 1);
+        let (s, effects) = transition(s, Event::SoftTimeout);
+        assert_eq!(effects, vec![Effect::Steer(SOFT_BUDGET_STEER.into())]);
+        assert_eq!(s.soft_budget(), SoftBudgetState::Steered);
+        let (s, _) = transition(s, turn());
+        let (s, _) = transition(s, checked(1));
+        assert_eq!(s.soft_budget(), SoftBudgetState::Steered);
+        assert!(s.soft_steer_sent());
     }
 
     #[test]

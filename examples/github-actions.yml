@@ -1,0 +1,45 @@
+# Example: run awrap as a gated patch step in GitHub Actions.
+name: awrap-autofix
+
+on:
+  workflow_dispatch:
+    inputs:
+      task:
+        description: Prompt describing the fix
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  autofix:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Run awrap
+        env:
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+        run: |
+          awrap run \
+            --harness pi \
+            --mode patch \
+            --isolate worktree \
+            --prompt "${{ inputs.task }}" \
+            --gate test 'cargo test --locked' \
+            --gate-timeout 3m \
+            --hard-timeout 15m \
+            --max-attempts 3 \
+            --out fix.patch \
+            --trace trace.json \
+            -- --no-approve --no-extensions --no-mcp
+
+      - name: Upload patch and trace
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: awrap-output
+          path: |
+            fix.patch
+            trace.json

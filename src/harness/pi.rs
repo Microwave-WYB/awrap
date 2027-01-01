@@ -10,13 +10,8 @@ use serde_json::Value;
 
 use super::{LaunchContext, LaunchPlan, Output, SessionInfo, base_env, base_env_remove, text_line};
 
-pub fn plan(ctx: &LaunchContext<'_>) -> LaunchPlan {
-    let mut args: Vec<std::ffi::OsString> = vec![
-        "--mode".into(),
-        "rpc".into(),
-        "--no-approve".into(),
-        "--no-extensions".into(),
-    ];
+pub fn plan(extra_args: &[String], ctx: &LaunchContext<'_>) -> LaunchPlan {
+    let mut args: Vec<std::ffi::OsString> = vec!["--mode".into(), "rpc".into()];
     if let Some(model) = ctx.model {
         args.push("--model".into());
         args.push(model.into());
@@ -29,6 +24,11 @@ pub fn plan(ctx: &LaunchContext<'_>) -> LaunchPlan {
         args.push("--session-dir".into());
         args.push(dir.into());
     }
+    if let Some(dir) = ctx.pi_agent_dir {
+        args.push("--agent-dir".into());
+        args.push(dir.into());
+    }
+    args.extend(extra_args.iter().map(Into::into));
     LaunchPlan {
         program: ctx.host.pi_bin.clone().unwrap_or_else(|| "pi".into()),
         args,
@@ -265,7 +265,10 @@ mod tests {
     #[test]
     fn plan_keeps_sessions_and_passes_options() {
         let fixture = Fixture::new(HostEnv::default());
-        let plan = plan(&fixture.ctx(false));
+        let plan = plan(
+            &["--no-approve".into(), "--no-extensions".into()],
+            &fixture.ctx(false),
+        );
         assert_eq!(plan.program, "pi");
         let args = plan.args_lossy();
         assert_eq!(
@@ -273,20 +276,41 @@ mod tests {
             [
                 "--mode",
                 "rpc",
-                "--no-approve",
-                "--no-extensions",
                 "--model",
                 "provider/model",
                 "--thinking",
                 "high",
                 "--session-dir",
-                "/work/sessions"
+                "/work/sessions",
+                "--no-approve",
+                "--no-extensions"
             ]
         );
         assert!(!args.iter().any(|a| a == "--no-session"));
+        assert!(!args.iter().any(|a| a == "--agent-dir"));
         assert_eq!(
             plan.env_value("AWRAP_OUT"),
             Some(std::ffi::OsStr::new("/work/.tmp/awrap-x/candidate"))
+        );
+
+        let mut ctx = fixture.ctx(false);
+        let agent_dir = std::path::Path::new("/work/.tmp/awrap-x/pi-agent");
+        ctx.pi_agent_dir = Some(agent_dir);
+        let plan = super::plan(&[], &ctx);
+        assert_eq!(
+            plan.args_lossy(),
+            [
+                "--mode",
+                "rpc",
+                "--model",
+                "provider/model",
+                "--thinking",
+                "high",
+                "--session-dir",
+                "/work/sessions",
+                "--agent-dir",
+                "/work/.tmp/awrap-x/pi-agent"
+            ]
         );
 
         let host = HostEnv {
@@ -294,7 +318,7 @@ mod tests {
             ..HostEnv::default()
         };
         let fixture = Fixture::new(host);
-        assert_eq!(super::plan(&fixture.ctx(true)).program, "/opt/pi");
+        assert_eq!(super::plan(&[], &fixture.ctx(true)).program, "/opt/pi");
     }
 
     #[test]

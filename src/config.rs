@@ -11,6 +11,8 @@ use std::time::Duration;
 use serde::Serialize;
 use thiserror::Error;
 
+use crate::mcp::McpSpec;
+
 /// Reasoning effort requested from the harness.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, clap::ValueEnum)]
 #[serde(rename_all = "lowercase")]
@@ -36,6 +38,14 @@ impl Effort {
             Effort::Max => "max",
         }
     }
+
+    /// Whether `agy acp` accepts this `thought_level` value.
+    pub fn is_supported_by_agy(self) -> bool {
+        matches!(
+            self,
+            Effort::Low | Effort::Medium | Effort::High | Effort::Xhigh
+        )
+    }
 }
 
 /// Harness names accepted on the command line.
@@ -45,6 +55,7 @@ pub enum HarnessKind {
     Fixture,
     Pi,
     Agy,
+    Acp,
     Cmd,
 }
 
@@ -72,8 +83,17 @@ pub enum HarnessConfig {
     Fixture {
         script: PathBuf,
     },
-    Pi,
-    Agy,
+    Pi {
+        extra_args: Vec<String>,
+    },
+    Agy {
+        extra_args: Vec<String>,
+    },
+    /// Any Agent Client Protocol (ACP) stdio server command.
+    Acp {
+        program: String,
+        args: Vec<String>,
+    },
     /// Any external command; the first element is the program.
     Cmd {
         program: String,
@@ -85,8 +105,9 @@ impl HarnessConfig {
     pub fn name(&self) -> &'static str {
         match self {
             HarnessConfig::Fixture { .. } => "fixture",
-            HarnessConfig::Pi => "pi",
-            HarnessConfig::Agy => "agy",
+            HarnessConfig::Pi { .. } => "pi",
+            HarnessConfig::Agy { .. } => "agy",
+            HarnessConfig::Acp { .. } => "acp",
             HarnessConfig::Cmd { .. } => "cmd",
         }
     }
@@ -197,6 +218,8 @@ pub struct ValidatedConfig {
     pub events: Option<PathBuf>,
     /// Native session directory passed to harnesses that support one.
     pub session_dir: Option<PathBuf>,
+    /// Optional MCP servers config loaded from `--mcp-config`.
+    pub mcp: Option<McpSpec>,
     pub work_dir: Option<PathBuf>,
     pub prompt: String,
     /// How long a process group gets between SIGTERM and SIGKILL, and how

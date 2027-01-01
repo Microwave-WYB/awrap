@@ -410,3 +410,62 @@ fn validation_errors_exit_2() {
     assert_eq!(outcome.code, Some(2));
     assert!(outcome.stdout.is_empty());
 }
+
+#[test]
+fn prompt_rejection_and_retry_failure_exit_1_with_turn_error_in_trace() {
+    let scratch = Scratch::new("turn-error-prompt");
+    let script = scratch.script(
+        r#"await prompt || exit 9
+emit '{"id":"awrap-1","type":"response","command":"prompt","success":false,"error":"no model configured"}'
+await prompt && exit 8
+exit 0"#,
+    );
+    let trace = scratch.path("trace.json");
+    let outcome = run(
+        awrap(&scratch, &script, &["--trace", trace.to_str().unwrap()]),
+        TIMEOUT,
+    );
+    assert_eq!(outcome.code, Some(1));
+    assert!(outcome.stdout.is_empty());
+    let trace = read_json(&trace);
+    assert_eq!(trace["stop_cause"]["kind"], "exec_error");
+    assert_eq!(trace["exit_code"], 1);
+    let attempts = trace["attempts"].as_array().unwrap();
+    assert_eq!(attempts.len(), 1);
+    assert_eq!(attempts[0]["turn_error"], "no model configured");
+
+    let scratch2 = Scratch::new("turn-error-retry");
+    let script2 = scratch2.script(
+        r#"await prompt || exit 9
+emit '{"type":"auto_retry_end","success":false,"attempt":3,"finalError":"529 overloaded"}'
+settle
+await prompt && exit 8
+exit 0"#,
+    );
+    let trace2 = scratch2.path("trace.json");
+    let outcome2 = run(
+        awrap(&scratch2, &script2, &["--trace", trace2.to_str().unwrap()]),
+        TIMEOUT,
+    );
+    assert_eq!(outcome2.code, Some(1));
+    assert!(outcome2.stdout.is_empty());
+    let trace2 = read_json(&trace2);
+    assert_eq!(trace2["stop_cause"]["kind"], "exec_error");
+    assert_eq!(trace2["attempts"][0]["turn_error"], "529 overloaded");
+}
+
+#[test]
+fn rpc_harness_exit_before_first_turn_exits_4_with_exit_code_in_trace() {
+    let scratch = Scratch::new("early-exit");
+    let script = scratch.script("exit 3");
+    let trace = scratch.path("trace.json");
+    let outcome = run(
+        awrap(&scratch, &script, &["--trace", trace.to_str().unwrap()]),
+        TIMEOUT,
+    );
+    assert_eq!(outcome.code, Some(4));
+    assert!(outcome.stdout.is_empty());
+    let trace = read_json(&trace);
+    assert_eq!(trace["stop_cause"]["kind"], "no_output");
+    assert_eq!(trace["harness_exit_code"], 3);
+}

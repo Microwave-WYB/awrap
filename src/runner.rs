@@ -18,10 +18,11 @@ use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
 use tokio::time::{Instant, sleep_until};
 
-use crate::config::{DeliveryMode, GateSpec, Isolation, ValidatedConfig};
-use crate::delivery::{self, Trace, random_hex};
+use crate::config::{DeliveryMode, GateSpec, HarnessConfig, Isolation, ValidatedConfig};
+use crate::delivery::{self, PatchBase, Trace, random_hex};
 use crate::gate::{GateResult, run_gates};
 use crate::harness::{self, Codec, HostEnv, LaunchContext, Output, SessionInfo};
+use crate::mcp;
 use crate::process::{OutputDrain, become_subreaper, exit_code, reap_orphans, terminate_group};
 use crate::state::{
     AttemptRecord, CheckOutcome, Effect, Event, Sig, State, StopCause, Termination, transition,
@@ -81,7 +82,8 @@ impl Signals {
 
 /// Run to completion and return the stop cause. Writes the trace if asked.
 pub async fn run(config: ValidatedConfig) -> StopCause {
-    let started = std::time::Instant::now();
+    let started = Instant::now();
+    let hard_deadline = started + config.budget.hard_timeout();
     let mut signals = match Signals::install() {
         Ok(signals) => signals,
         Err(err) => {
@@ -101,7 +103,18 @@ pub async fn run(config: ValidatedConfig) -> StopCause {
     };
     let mut report = Report::default();
     let cause = match std::env::current_dir() {
-        Ok(cwd) => execute(&config, &run_id, &cwd, &mut report, &mut signals).await,
+        Ok(cwd) => {
+            execute(
+                &config,
+                &run_id,
+                &cwd,
+                started,
+                hard_deadline,
+                &mut report,
+                &mut signals,
+            )
+            .await
+        }
         Err(err) => {
             eprintln!("awrap: cannot read the current directory: {err}");
             StopCause::ExecError
@@ -140,11 +153,13 @@ async fn execute(
     config: &ValidatedConfig,
     run_id: &str,
     cwd: &Path,
+    started: Instant,
+    hard_deadline: Instant,
     report: &mut Report,
     signals: &mut Signals,
 ) -> StopCause {
     if let Some(condition) = &config.skip_unless {
-        match condition_holds(condition, cwd, config.budget.hard_timeout(), signals).await {
+        match condition_holds(condition, cwd, hard_deadline, signals).await {
             Ok(true) => {}
             Ok(false) => {
                 eprintln!("awrap: skip-unless condition failed; skipping the run");
@@ -163,15 +178,32 @@ async fn execute(
             return cause;
         }
     };
-    let cause = match signals.pending().await {
-        Some(sig) => StopCause::Signal { signal: sig },
-        None => match run_harness(config, cwd, &workspace, report, signals).await {
-            Ok(cause) => cause,
-            Err(Failure(cause, message)) => {
-                eprintln!("awrap: {message}");
-                cause
+    let cause = if Instant::now() >= hard_deadline {
+        eprintln!("awrap: hard timeout reached");
+        StopCause::HardTimeout
+    } else {
+        match signals.pending().await {
+            Some(sig) => StopCause::Signal { signal: sig },
+            None => {
+                match run_harness(
+                    config,
+                    cwd,
+                    &workspace,
+                    started,
+                    hard_deadline,
+                    report,
+                    signals,
+                )
+                .await
+                {
+                    Ok(cause) => cause,
+                    Err(Failure(cause, message)) => {
+                        eprintln!("awrap: {message}");
+                        cause
+                    }
+                }
             }
-        },
+        }
     };
     workspace.cleanup();
     cause
@@ -184,11 +216,11 @@ fn exec_error(message: impl Into<String>) -> Failure {
     Failure(StopCause::ExecError, message.into())
 }
 
-/// Run `sh -c condition`; its stdout goes to stderr. A signal stops it.
+/// Run `sh -c condition`; its stdout goes to stderr. A signal or deadline stops it.
 async fn condition_holds(
     condition: &str,
     cwd: &Path,
-    timeout: Duration,
+    deadline: Instant,
     signals: &mut Signals,
 ) -> Result<bool, Failure> {
     let mut command = tokio::process::Command::new("sh");
@@ -211,7 +243,10 @@ async fn condition_holds(
                 .map(|s| s.success())
                 .map_err(|e| exec_error(format!("skip-unless command failed: {e}")));
         }
-        _ = tokio::time::sleep(timeout) => exec_error("skip-unless command timed out"),
+        _ = sleep_until(deadline) => Failure(
+            StopCause::HardTimeout,
+            "hard timeout reached while running the skip-unless command".into(),
+        ),
         sig = signals.recv() => Failure(
             StopCause::Signal { signal: sig },
             "interrupted while running the skip-unless command".into(),
@@ -231,9 +266,9 @@ struct PatchSetup {
     /// The tree whose diff is the candidate.
     tree: PathBuf,
     /// Commit (worktree isolation) or tree object (in place) the run started from.
-    base: String,
-    /// The run directory relative to `tree`, when it sits inside it.
-    exclude: Option<PathBuf>,
+    base: PatchBase,
+    /// Paths relative to `tree` excluded from snapshot and patch export.
+    excludes: Vec<PathBuf>,
     /// The harness working directory relative to the tree root.
     subdir: PathBuf,
 }
@@ -326,27 +361,37 @@ impl Workspace {
                 PatchSetup {
                     repo,
                     tree: worktree,
-                    base,
-                    exclude: None,
+                    base: PatchBase::Commit(base),
+                    excludes: Vec::new(),
                     subdir,
                 }
             }
             Isolation::InPlace => {
                 delivery::head_rev(&repo).map_err(exec_error)?;
-                let exclude = std::fs::canonicalize(&self.run_dir)
-                    .ok()
-                    .and_then(|d| d.strip_prefix(&repo).ok().map(Path::to_path_buf));
-                let base = delivery::snapshot_tree(
-                    &repo,
-                    &self.run_dir.join("base-index"),
-                    exclude.as_deref(),
-                )
-                .map_err(exec_error)?;
+                let mut excludes = Vec::new();
+                for candidate in [
+                    Some(self.run_dir.clone()),
+                    config.events.as_deref().map(|p| absolutize(cwd, p)),
+                    config.session_dir.as_deref().map(|p| absolutize(cwd, p)),
+                ]
+                .into_iter()
+                .flatten()
+                {
+                    if let Some(rel) = relative_to_repo(&repo, &candidate)
+                        && !rel.as_os_str().is_empty()
+                        && !excludes.contains(&rel)
+                    {
+                        excludes.push(rel);
+                    }
+                }
+                let base =
+                    delivery::snapshot_tree(&repo, &self.run_dir.join("base-index"), &excludes)
+                        .map_err(exec_error)?;
                 PatchSetup {
                     tree: repo.clone(),
                     repo,
-                    base,
-                    exclude,
+                    base: PatchBase::Tree(base),
+                    excludes,
                     subdir,
                 }
             }
@@ -384,6 +429,37 @@ fn absolutize(cwd: &Path, path: &Path) -> PathBuf {
     } else {
         cwd.join(path)
     }
+}
+
+/// Convert `path` to a path relative to `repo`, even when `path` (or its
+/// parent directories) does not exist yet.
+fn relative_to_repo(repo: &Path, path: &Path) -> Option<PathBuf> {
+    let canon_repo = std::fs::canonicalize(repo).ok()?;
+    let resolved = if path.exists() {
+        std::fs::canonicalize(path).ok()?
+    } else {
+        let mut tail = Vec::new();
+        let mut cur = path;
+        loop {
+            if cur.exists() {
+                let mut base = std::fs::canonicalize(cur).ok()?;
+                for component in tail.into_iter().rev() {
+                    base.push(component);
+                }
+                break base;
+            }
+            let name = cur.file_name()?;
+            tail.push(name.to_os_string());
+            cur = cur.parent()?;
+            if cur.as_os_str().is_empty() {
+                cur = Path::new(".");
+            }
+        }
+    };
+    resolved
+        .strip_prefix(&canon_repo)
+        .ok()
+        .map(Path::to_path_buf)
 }
 
 /// `$XDG_RUNTIME_DIR` when it is set, a directory, and private (mode 0700).
@@ -479,7 +555,7 @@ async fn check_patch(
     let exported = {
         let patch = patch.clone();
         blocking(move || {
-            delivery::export_patch(&patch.tree, &patch.base, &index, patch.exclude.as_deref())
+            delivery::export_patch(&patch.tree, patch.base.rev(), &index, &patch.excludes)
         })
         .await
     };
@@ -492,7 +568,7 @@ async fn check_patch(
         }
         Ok(bytes) => bytes,
         Err(message) => {
-            return CheckOutcome::NoCandidate(format!("Cannot export your changes: {message}"));
+            return CheckOutcome::Error(format!("cannot export patch: {message}"));
         }
     };
     if let Err(err) = tokio::fs::write(&candidate, bytes).await {
@@ -676,11 +752,32 @@ async fn run_harness(
     config: &ValidatedConfig,
     cwd: &Path,
     workspace: &Workspace,
+    started: Instant,
+    hard_deadline: Instant,
     report: &mut Report,
     signals: &mut Signals,
 ) -> Result<StopCause, Failure> {
     let host = HostEnv::from_process();
     let session_dir = config.session_dir.as_deref().map(|d| absolutize(cwd, d));
+    let pi_agent_dir = match (&config.harness, &config.mcp) {
+        (HarnessConfig::Pi { .. }, Some(mcp)) => Some(
+            mcp::prepare_pi_agent_dir(
+                &workspace.run_dir,
+                mcp::default_pi_agent_dir().as_deref(),
+                &mcp.config,
+                config.budget.hard_timeout().as_secs(),
+            )
+            .map_err(exec_error)?,
+        ),
+        _ => None,
+    };
+    let mcp_config_path = config.mcp.as_ref().map(|m| absolutize(cwd, &m.path));
+    let effective_harness = match &config.harness {
+        HarnessConfig::Fixture { script } => HarnessConfig::Fixture {
+            script: absolutize(cwd, script),
+        },
+        other => other.clone(),
+    };
     let ctx = LaunchContext {
         mode: config.mode,
         out: workspace.staging(),
@@ -688,9 +785,12 @@ async fn run_harness(
         model: config.model.as_deref(),
         effort: config.effort,
         session_dir: session_dir.as_deref(),
+        pi_agent_dir: pi_agent_dir.as_deref(),
+        mcp: config.mcp.as_ref().map(|m| &m.config),
+        mcp_config_path: mcp_config_path.as_deref(),
         host: &host,
     };
-    let (plan, mut codec): (_, Codec) = harness::plan(&config.harness, &ctx);
+    let (plan, mut codec): (_, Codec) = harness::plan(&effective_harness, &ctx);
     let caps = codec.caps();
     let prompt = harness::initial_prompt(
         &config.prompt,
@@ -706,6 +806,8 @@ async fn run_harness(
         )),
         None => None,
     };
+    // Best-effort check: under a current-thread runtime synchronous git calls
+    // may have kept the signal driver from turning; the event loop still catches it.
     if let Some(sig) = signals.pending().await {
         return Ok(StopCause::Signal { signal: sig });
     }
@@ -729,7 +831,6 @@ async fn run_harness(
             plan.program.to_string_lossy()
         ))
     })?;
-    let started = Instant::now();
     let pgid = child.id();
     eprintln!(
         "awrap: started harness `{}` (pid {})",
@@ -768,7 +869,6 @@ async fn run_harness(
         config.budget.max_attempts(),
         harness::retry_hint(config.mode, workspace.staging()),
     );
-    let hard_deadline = started + config.budget.hard_timeout();
     let mut soft_deadline = config.budget.soft_timeout().map(|soft| started + soft);
     let mut harness_running = true;
     // Exit status held back until stdout is drained, so a final
@@ -918,4 +1018,37 @@ async fn run_harness(
         }
         failed => failed.stop_cause(),
     })
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn relative_to_repo_handles_existing_missing_and_outside() {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join(".tmp")
+            .join(format!("unit-runner-rel-{}", std::process::id()));
+        let repo = root.join("repo");
+        let existing = repo.join("existing-dir");
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&existing).unwrap();
+
+        assert_eq!(
+            relative_to_repo(&repo, &existing),
+            Some(PathBuf::from("existing-dir"))
+        );
+        assert_eq!(
+            relative_to_repo(&repo, &repo.join("new-events.jsonl")),
+            Some(PathBuf::from("new-events.jsonl"))
+        );
+        assert_eq!(
+            relative_to_repo(&repo, &repo.join("logs/sub/events.jsonl")),
+            Some(PathBuf::from("logs/sub/events.jsonl"))
+        );
+        assert_eq!(relative_to_repo(&repo, &root.join("outside.jsonl")), None);
+
+        std::fs::remove_dir_all(&root).unwrap();
+    }
 }

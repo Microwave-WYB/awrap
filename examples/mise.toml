@@ -1,0 +1,36 @@
+# Example: pin awrap tasks in mise.toml.
+#
+# Run: mise run draft-changelog
+#      mise run repair-tests
+
+[tasks.draft-changelog]
+description = "Generate CHANGELOG.next.md and gate on format and non-empty body"
+sources = ["Cargo.toml", "src/**/*.rs"]
+outputs = ["CHANGELOG.next.md"]
+run = """
+awrap run \
+  --harness pi \
+  --prompt "Summarize changes since the last git tag in Markdown." \
+  --gate nonempty 'test -s "$AWRAP_CANDIDATE"' \
+  --gate heading 'grep -q "^## " "$AWRAP_CANDIDATE"' \
+  --out CHANGELOG.next.md \
+  --trace .tmp/changelog.trace.json \
+  -- --no-approve --no-extensions --no-mcp
+"""
+
+[tasks.repair-tests]
+description = "Produce a patch that passes the test suite inside a clean verify worktree"
+run = """
+awrap run \
+  --harness acp \
+  --prompt "Fix the failing unit tests with the smallest change." \
+  --mode patch \
+  --isolate worktree \
+  --gate test 'cargo test --locked' \
+  --gate-timeout 3m \
+  --hard-timeout 20m \
+  --max-attempts 3 \
+  --out .tmp/repair-tests.patch \
+  --trace .tmp/repair-tests.trace.json \
+  -- claude-agent-acp
+"""

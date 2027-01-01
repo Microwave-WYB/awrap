@@ -13,6 +13,7 @@ use crate::config::{
     Budget, ConfigError, DeliveryMode, Effort, GateSpec, HarnessConfig, HarnessKind, IsolateKind,
     Isolation, ModeKind, OutputTarget, ValidatedConfig, parse_duration,
 };
+use crate::mcp::{McpConfig, McpSpec};
 
 pub const DEFAULT_GATE_TIMEOUT: Duration = Duration::from_secs(60);
 pub const DEFAULT_HARD_TIMEOUT: Duration = Duration::from_secs(3600);
@@ -50,9 +51,6 @@ pub struct RunArgs {
     /// Script for the fixture harness (also AWRAP_FIXTURE_SCRIPT).
     #[arg(long, value_name = "PATH")]
     pub fixture_script: Option<PathBuf>,
-    /// Command line for the cmd harness. Consumes the remaining arguments.
-    #[arg(long, num_args = 1.., allow_hyphen_values = true, value_name = "CMD")]
-    pub harness_cmd: Option<Vec<String>>,
     #[arg(long)]
     pub model: Option<String>,
     #[arg(long, value_enum)]
@@ -95,12 +93,19 @@ pub struct RunArgs {
     /// Native session directory for harnesses that support one (pi).
     #[arg(long, value_name = "PATH")]
     pub session_dir: Option<PathBuf>,
+    /// Optional MCP config JSON file (`{"mcpServers": {...}}`), injected on demand.
+    #[arg(long, value_name = "PATH")]
+    pub mcp_config: Option<PathBuf>,
     /// Directory for temporary run state (default <repo>/.tmp).
     #[arg(long, value_name = "PATH")]
     pub work_dir: Option<PathBuf>,
     /// Grace period between SIGTERM and SIGKILL (default 3s).
     #[arg(long, value_parser = parse_duration, value_name = "DUR")]
     pub kill_grace: Option<Duration>,
+    /// Extra arguments after `--`: appended to `pi`/`agy`, or the full
+    /// command line for `acp`/`cmd`.
+    #[arg(last = true, allow_hyphen_values = true, value_name = "ARG")]
+    pub extra_args: Vec<String>,
 }
 
 /// The prompt on awrap's own stdin, read only when it is needed.
@@ -198,26 +203,59 @@ fn resolve_harness(
 ) -> Result<HarnessConfig, ConfigError> {
     let kind = match args.harness {
         Some(kind) => kind,
-        None if args.harness_cmd.is_some() => HarnessKind::Cmd,
         None if args.fixture_script.is_some() => HarnessKind::Fixture,
         None => {
             return Err(ConfigError::Invalid(
-                "no harness given (use --harness fixture|pi|agy|cmd)".into(),
+                "no harness given (use --harness fixture|pi|agy|acp|cmd)".into(),
             ));
         }
     };
-    if args.harness_cmd.is_some() && kind != HarnessKind::Cmd {
-        return Err(ConfigError::Invalid(
-            "--harness-cmd requires --harness cmd".into(),
-        ));
-    }
     if args.fixture_script.is_some() && kind != HarnessKind::Fixture {
         return Err(ConfigError::Invalid(
             "--fixture-script requires --harness fixture".into(),
         ));
     }
+    if args.session_dir.is_some() && kind != HarnessKind::Pi {
+        return Err(ConfigError::Invalid(format!(
+            "--session-dir is only supported with --harness pi (not {})",
+            kind_name(kind)
+        )));
+    }
+    if matches!(kind, HarnessKind::Cmd | HarnessKind::Fixture) {
+        if args.model.is_some() {
+            return Err(ConfigError::Invalid(format!(
+                "--model is not supported with --harness {}",
+                kind_name(kind)
+            )));
+        }
+        if args.effort.is_some() {
+            return Err(ConfigError::Invalid(format!(
+                "--effort is not supported with --harness {}",
+                kind_name(kind)
+            )));
+        }
+    }
+    if kind == HarnessKind::Agy
+        && let Some(effort) = args.effort
+        && !effort.is_supported_by_agy()
+    {
+        return Err(ConfigError::Invalid(format!(
+            "agy supports --effort low|medium|high|xhigh, got `{}`",
+            effort.as_str()
+        )));
+    }
+    if args.mcp_config.is_some() && kind == HarnessKind::Cmd {
+        return Err(ConfigError::Invalid(
+            "--mcp-config is not supported with --harness cmd".into(),
+        ));
+    }
     Ok(match kind {
         HarnessKind::Fixture => {
+            if !args.extra_args.is_empty() {
+                return Err(ConfigError::Invalid(
+                    "extra arguments after `--` are not supported with --harness fixture".into(),
+                ));
+            }
             let script = args
                 .fixture_script
                 .clone()
@@ -229,20 +267,49 @@ fn resolve_harness(
                 })?;
             HarnessConfig::Fixture { script }
         }
-        HarnessKind::Pi => HarnessConfig::Pi,
-        HarnessKind::Agy => HarnessConfig::Agy,
-        HarnessKind::Cmd => {
-            let mut argv = args.harness_cmd.clone().unwrap_or_default().into_iter();
+        HarnessKind::Pi => HarnessConfig::Pi {
+            extra_args: args.extra_args.clone(),
+        },
+        HarnessKind::Agy => HarnessConfig::Agy {
+            extra_args: args.extra_args.clone(),
+        },
+        HarnessKind::Acp => {
+            let mut argv = args.extra_args.clone().into_iter();
             let program = argv
                 .next()
                 .filter(|p| !p.trim().is_empty())
-                .ok_or_else(|| ConfigError::Invalid("cmd harness needs --harness-cmd".into()))?;
+                .ok_or_else(|| {
+                    ConfigError::Invalid("acp harness needs a command after `--`".into())
+                })?;
+            HarnessConfig::Acp {
+                program,
+                args: argv.collect(),
+            }
+        }
+        HarnessKind::Cmd => {
+            let mut argv = args.extra_args.clone().into_iter();
+            let program = argv
+                .next()
+                .filter(|p| !p.trim().is_empty())
+                .ok_or_else(|| {
+                    ConfigError::Invalid("cmd harness needs a command after `--`".into())
+                })?;
             HarnessConfig::Cmd {
                 program,
                 args: argv.collect(),
             }
         }
     })
+}
+
+fn kind_name(kind: HarnessKind) -> &'static str {
+    match kind {
+        HarnessKind::Fixture => "fixture",
+        HarnessKind::Pi => "pi",
+        HarnessKind::Agy => "agy",
+        HarnessKind::Acp => "acp",
+        HarnessKind::Cmd => "cmd",
+    }
 }
 
 /// Validate parsed flags.
@@ -302,6 +369,13 @@ pub fn resolve(
             "--skip-unless command is empty".into(),
         ));
     }
+    let mcp = match args.mcp_config.as_ref() {
+        Some(path) => Some(McpSpec {
+            config: McpConfig::load(path)?,
+            path: path.clone(),
+        }),
+        None => None,
+    };
     // Read the prompt last: it may consume stdin.
     let prompt = read_prompt(&args, stdin)?;
     Ok(ValidatedConfig {
@@ -316,6 +390,7 @@ pub fn resolve(
         trace: args.trace,
         events: args.events,
         session_dir: args.session_dir,
+        mcp,
         work_dir: args.work_dir,
         prompt,
         kill_grace: args.kill_grace.unwrap_or(DEFAULT_KILL_GRACE),
@@ -382,7 +457,7 @@ mod tests {
             "500ms",
         ])
         .unwrap();
-        assert_eq!(config.harness, HarnessConfig::Pi);
+        assert_eq!(config.harness, HarnessConfig::Pi { extra_args: vec![] });
         assert_eq!(config.model.as_deref(), Some("provider/model-a"));
         assert_eq!(config.effort, Some(Effort::High));
         assert_eq!(
@@ -540,8 +615,62 @@ mod tests {
     }
 
     #[test]
-    fn harness_cmd_consumes_rest_and_infers_kind() {
-        let config = res(&["--prompt", "x", "--harness-cmd", "agent", "--flag", "-v"]).unwrap();
+    fn extra_args_passthrough_and_acp_cmd_harnesses() {
+        let config = res(&[
+            "--harness",
+            "pi",
+            "--prompt",
+            "x",
+            "--",
+            "--no-approve",
+            "--no-extensions",
+        ])
+        .unwrap();
+        assert_eq!(
+            config.harness,
+            HarnessConfig::Pi {
+                extra_args: vec!["--no-approve".into(), "--no-extensions".into()]
+            }
+        );
+
+        let config = res(&["--harness", "agy", "--prompt", "x", "--", "--sandbox"]).unwrap();
+        assert_eq!(
+            config.harness,
+            HarnessConfig::Agy {
+                extra_args: vec!["--sandbox".into()]
+            }
+        );
+
+        let config = res(&[
+            "--harness",
+            "acp",
+            "--prompt",
+            "x",
+            "--",
+            "claude-agent-acp",
+            "--flag",
+        ])
+        .unwrap();
+        assert_eq!(
+            config.harness,
+            HarnessConfig::Acp {
+                program: "claude-agent-acp".into(),
+                args: vec!["--flag".into()]
+            }
+        );
+        assert!(res(&["--harness", "acp", "--prompt", "x"]).is_err());
+
+        let config = res(&[
+            "--harness",
+            "cmd",
+            "--prompt",
+            "x",
+            "--",
+            "agent",
+            "--flag",
+            "-v",
+        ])
+        .unwrap();
         assert_eq!(
             config.harness,
             HarnessConfig::Cmd {
@@ -549,8 +678,80 @@ mod tests {
                 args: vec!["--flag".into(), "-v".into()]
             }
         );
-        assert!(res(&["--harness", "pi", "--prompt", "x", "--harness-cmd", "a"]).is_err());
         assert!(res(&["--harness", "cmd", "--prompt", "x"]).is_err());
+        assert!(
+            res(&[
+                "--harness",
+                "fixture",
+                "--fixture-script",
+                "f.sh",
+                "--prompt",
+                "x",
+                "--",
+                "-v"
+            ])
+            .is_err()
+        );
+        assert!(
+            Cli::try_parse_from(["awrap", "run", "--prompt", "x", "--harness-cmd", "agent"])
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn rejects_unsupported_flags_per_harness() {
+        for bad in ["off", "minimal", "max"] {
+            let err = res(&["--harness", "agy", "--effort", bad, "--prompt", "x"])
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("low|medium|high|xhigh"), "{bad}: {err}");
+        }
+        for good in ["low", "medium", "high", "xhigh"] {
+            assert!(res(&["--harness", "agy", "--effort", good, "--prompt", "x"]).is_ok());
+        }
+        for h in ["agy", "acp", "cmd", "fixture"] {
+            let mut argv = vec!["--harness", h, "--session-dir", "s", "--prompt", "x"];
+            if h == "fixture" {
+                argv.extend(["--fixture-script", "f.sh"]);
+            }
+            if matches!(h, "acp" | "cmd") {
+                argv.extend(["--", "agent"]);
+            }
+            assert!(res(&argv).is_err(), "{h} should reject --session-dir");
+        }
+        for h in ["cmd", "fixture"] {
+            let base = if h == "fixture" {
+                vec!["--harness", h, "--fixture-script", "f.sh", "--prompt", "x"]
+            } else {
+                vec!["--harness", h, "--prompt", "x"]
+            };
+            let mut with_model = base.clone();
+            with_model.extend(["--model", "m"]);
+            if h == "cmd" {
+                with_model.extend(["--", "agent"]);
+            }
+            assert!(res(&with_model).is_err(), "{h} should reject --model");
+
+            let mut with_effort = base;
+            with_effort.extend(["--effort", "high"]);
+            if h == "cmd" {
+                with_effort.extend(["--", "agent"]);
+            }
+            assert!(res(&with_effort).is_err(), "{h} should reject --effort");
+        }
+        assert!(
+            res(&[
+                "--harness",
+                "cmd",
+                "--mcp-config",
+                "mcp.json",
+                "--prompt",
+                "x",
+                "--",
+                "agent"
+            ])
+            .is_err()
+        );
     }
 
     #[test]
