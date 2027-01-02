@@ -19,8 +19,8 @@ use serde_json::{Map, Value, json};
 
 use crate::config::ConfigError;
 
-/// Default minimum per-request MCP timeout in seconds for `pi`.
-const MIN_PI_MCP_TIMEOUT_SECS: u64 = 60;
+/// Default minimum per-request MCP timeout in seconds for `pi` and `codex`.
+const MIN_MCP_TIMEOUT_SECS: u64 = 60;
 
 /// One MCP server entry from `--mcp-config`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -119,8 +119,10 @@ impl McpConfig {
         Value::Array(list)
     }
 
-    /// Render entries as Codex `thread/start.params.config.mcp_servers`.
-    pub fn to_codex_config_json(&self) -> Value {
+    /// Render entries as Codex `thread/start.params.config.mcp_servers`, with
+    /// `tool_timeout_sec: max(hard_timeout_secs, 60)` on every server.
+    pub fn to_codex_config_json(&self, hard_timeout_secs: u64) -> Value {
+        let timeout = hard_timeout_secs.max(MIN_MCP_TIMEOUT_SECS);
         let mut out = Map::new();
         for (name, server) in &self.servers {
             let mut obj = Map::new();
@@ -167,6 +169,7 @@ impl McpConfig {
                     }
                 }
             }
+            obj.insert("tool_timeout_sec".into(), Value::from(timeout));
             out.insert(name.clone(), Value::Object(obj));
         }
         Value::Object(out)
@@ -175,7 +178,7 @@ impl McpConfig {
     /// Render a `pi` `mcp.json` document with `exposure: "direct"` and
     /// `timeout: max(hard_timeout_secs, 60)` on every server.
     pub fn to_pi_mcp_json(&self, hard_timeout_secs: u64) -> Value {
-        let timeout = hard_timeout_secs.max(MIN_PI_MCP_TIMEOUT_SECS);
+        let timeout = hard_timeout_secs.max(MIN_MCP_TIMEOUT_SECS);
         let mut out = Map::new();
         for (name, server) in &self.servers {
             let mut obj = Map::new();
@@ -477,22 +480,26 @@ mod tests {
         let pi_long = cfg.to_pi_mcp_json(180);
         assert_eq!(pi_long["mcpServers"]["fs"]["timeout"], 180);
 
-        let codex = cfg.to_codex_config_json();
+        let codex = cfg.to_codex_config_json(30);
         assert_eq!(
             codex,
             json!({
                 "docs": {
                     "url": "https://example.com/mcp",
-                    "http_headers": {"Authorization": "Bearer x"}
+                    "http_headers": {"Authorization": "Bearer x"},
+                    "tool_timeout_sec": 60
                 },
                 "fs": {
                     "command": "npx",
                     "args": ["-y", "server-fs"],
                     "env": {"A": "1", "B": "2"},
-                    "cwd": "/tmp"
+                    "cwd": "/tmp",
+                    "tool_timeout_sec": 60
                 }
             })
         );
+        let codex_long = cfg.to_codex_config_json(180);
+        assert_eq!(codex_long["fs"]["tool_timeout_sec"], 180);
     }
 
     #[test]

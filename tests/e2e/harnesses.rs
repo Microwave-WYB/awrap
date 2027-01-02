@@ -487,8 +487,20 @@ fn codex_handshake_two_round_repair_and_events() {
 
     let ts = read_json(&scratch.path("thread-start.json"));
     assert_eq!(ts["params"]["approvalPolicy"], "never");
-    assert_eq!(ts["params"]["sandbox"], "workspace-write");
+    assert_eq!(ts["params"]["sandbox"], "danger-full-access");
     assert_eq!(ts["params"]["config"]["model_reasoning_effort"], "low");
+    assert!(ts["params"]["config"].get("mcp_servers").is_none());
+    assert!(
+        ts["params"]["config"]
+            .get("sandbox_workspace_write")
+            .is_none()
+    );
+
+    let first_turn = read_json(&scratch.path("turn-start-1.json"));
+    assert_eq!(
+        first_turn["params"]["sandboxPolicy"],
+        serde_json::json!({ "type": "dangerFullAccess" })
+    );
 
     let repair = read_json(&scratch.path("turn-start-2.json"));
     assert_eq!(repair["params"]["threadId"], "codex-thr-1");
@@ -638,14 +650,114 @@ fn codex_mcp_config_injected_in_thread_start_config() {
             "command": "echo",
             "args": ["hi"],
             "env": {"K": "V"},
-            "cwd": "/tmp"
+            "cwd": "/tmp",
+            "tool_timeout_sec": 3600
         })
     );
     assert_eq!(
         ts["params"]["config"]["mcp_servers"]["docs"],
         serde_json::json!({
             "url": "https://example.com/mcp",
-            "http_headers": {"Authorization": "Bearer tok"}
+            "http_headers": {"Authorization": "Bearer tok"},
+            "tool_timeout_sec": 3600
         })
     );
+}
+
+#[test]
+fn codex_hard_timeout_sends_turn_interrupt() {
+    let scratch = Scratch::new("codex-interrupt");
+    let mock = r#"#!/bin/sh
+set -u
+trap '' TERM
+while IFS= read -r line; do
+  id=$(printf '%s\n' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{"id":%s,"result":{}}\n' "$id" ;;
+    *'"method":"thread/start"'*)
+      printf '{"id":%s,"result":{"model":"gpt-mock","thread":{"id":"thr-int"}}}\n' "$id" ;;
+    *'"method":"turn/start"'*)
+      printf '{"id":%s,"result":{"turn":{"id":"t-int","status":"inProgress"}}}\n' "$id"
+      printf '{"method":"turn/started","params":{"threadId":"thr-int","turn":{"id":"t-int","status":"inProgress"}}}\n' ;;
+    *'"method":"turn/interrupt"'*)
+      printf '%s\n' "$line" > "$FIXTURE_OUT/interrupt.json"
+      exit 0 ;;
+  esac
+done
+"#;
+    let codex = scratch.executable("codex", mock);
+    let mut command = awrap_raw(&scratch);
+    command.env("AWRAP_CODEX_BIN", &codex).args([
+        "--harness",
+        "codex",
+        "--hard-timeout",
+        "600ms",
+        "--prompt",
+        "Hang until interrupted.",
+    ]);
+    let outcome = run(command, TIMEOUT);
+    assert_eq!(outcome.code, Some(124));
+    let interrupt = read_json(&scratch.path("interrupt.json"));
+    assert_eq!(interrupt["method"], "turn/interrupt");
+    assert_eq!(interrupt["params"]["threadId"], "thr-int");
+    assert_eq!(interrupt["params"]["turnId"], "t-int");
+}
+
+#[test]
+fn codex_thread_start_and_turn_start_errors_exit_1() {
+    let scratch = Scratch::new("codex-start-err");
+    let mock_thread_err = r#"#!/bin/sh
+set -u
+while IFS= read -r line; do
+  id=$(printf '%s\n' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{"id":%s,"result":{}}\n' "$id" ;;
+    *'"method":"thread/start"'*)
+      printf '{"id":%s,"error":{"code":-32600,"message":"invalid thread config"}}\n' "$id" ;;
+  esac
+done
+"#;
+    let codex = scratch.executable("codex-thr-err", mock_thread_err);
+    let mut command = awrap_raw(&scratch);
+    command.env("AWRAP_CODEX_BIN", &codex).args([
+        "--harness",
+        "codex",
+        "--prompt",
+        "Fail thread start.",
+    ]);
+    let outcome = run(command, TIMEOUT);
+    assert_eq!(outcome.code, Some(1));
+    assert!(outcome.stderr.contains("invalid thread config"));
+
+    let mock_turn_err = r#"#!/bin/sh
+set -u
+while IFS= read -r line; do
+  id=$(printf '%s\n' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{"id":%s,"result":{}}\n' "$id" ;;
+    *'"method":"thread/start"'*)
+      printf '{"id":%s,"result":{"model":"gpt-mock","thread":{"id":"thr-te"}}}\n' "$id" ;;
+    *'"method":"turn/start"'*)
+      printf '{"id":%s,"error":{"code":-32000,"message":"model quota exceeded"}}\n' "$id" ;;
+  esac
+done
+"#;
+    let codex = scratch.executable("codex-turn-err", mock_turn_err);
+    let trace = scratch.path("turn-err-trace.json");
+    let mut command = awrap_raw(&scratch);
+    command.env("AWRAP_CODEX_BIN", &codex).args([
+        "--harness",
+        "codex",
+        "--prompt",
+        "Fail turn start.",
+        "--trace",
+        trace.to_str().unwrap(),
+    ]);
+    let outcome = run(command, TIMEOUT);
+    assert_eq!(outcome.code, Some(1));
+    let trace = read_json(&trace);
+    assert_eq!(trace["attempts"][0]["turn_error"], "model quota exceeded");
 }

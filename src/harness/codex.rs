@@ -5,10 +5,10 @@
 //! The handshake is strictly sequential: `initialize`, then (after its
 //! response) the `initialized` notification and `thread/start` (carrying
 //! `model`, `approvalPolicy`, `sandbox`, and optional `config` overrides for
-//! `model_reasoning_effort`, `mcp_servers`, and `sandbox_workspace_write`),
-//! then `turn/start`. `turn/completed` ends a turn. A soft timeout sends
-//! `turn/steer` (race failures are logged and ignored); a failed gate sends
-//! another `turn/start` on the same thread.
+//! `model_reasoning_effort` and `mcp_servers`), then `turn/start`.
+//! `turn/completed` ends a turn. A soft timeout sends `turn/steer` (race
+//! failures are logged and ignored); a failed gate sends another `turn/start`
+//! on the same thread.
 
 use std::collections::BTreeSet;
 use std::path::Path;
@@ -47,8 +47,6 @@ pub struct CodexCodec {
     cwd: String,
     model: Option<String>,
     effort: Option<Effort>,
-    /// Parent directory of `$AWRAP_OUT` in content mode, added to writable roots.
-    out_dir: Option<String>,
     /// Pre-rendered `config.mcp_servers` object, or `Null` when omitted/empty.
     mcp_servers: Value,
     phase: Phase,
@@ -66,20 +64,14 @@ pub struct CodexCodec {
 impl CodexCodec {
     pub fn new(
         cwd: &Path,
-        out: Option<&Path>,
         model: Option<&str>,
         effort: Option<Effort>,
         mcp_servers: Value,
     ) -> Self {
-        let out_dir = out
-            .and_then(Path::parent)
-            .filter(|p| !p.as_os_str().is_empty())
-            .map(|p| p.to_string_lossy().into_owned());
         Self {
             cwd: cwd.to_string_lossy().into_owned(),
             model: model.map(str::to_string),
             effort,
-            out_dir,
             mcp_servers,
             phase: Phase::Initializing { id: 0 },
             next_id: 1,
@@ -116,7 +108,7 @@ impl CodexCodec {
         let mut params = Map::new();
         params.insert("cwd".into(), Value::String(self.cwd.clone()));
         params.insert("approvalPolicy".into(), Value::String("never".into()));
-        params.insert("sandbox".into(), Value::String("workspace-write".into()));
+        params.insert("sandbox".into(), Value::String("danger-full-access".into()));
         if let Some(model) = &self.model {
             params.insert("model".into(), Value::String(model.clone()));
         }
@@ -132,12 +124,6 @@ impl CodexCodec {
         {
             config.insert("mcp_servers".into(), self.mcp_servers.clone());
         }
-        if let Some(out_dir) = &self.out_dir {
-            config.insert(
-                "sandbox_workspace_write".into(),
-                json!({ "writable_roots": [out_dir] }),
-            );
-        }
         if !config.is_empty() {
             params.insert("config".into(), Value::Object(config));
         }
@@ -146,11 +132,6 @@ impl CodexCodec {
 
     fn send_turn_start(&mut self, text: &str) -> Vec<Output> {
         let thread_id = self.thread_id.clone().unwrap_or_default();
-        let writable_roots: Vec<Value> = self
-            .out_dir
-            .iter()
-            .map(|dir| Value::String(dir.clone()))
-            .collect();
         let (id, out) = self.request(
             "turn/start",
             json!({
@@ -158,10 +139,7 @@ impl CodexCodec {
                 "input": [{ "type": "text", "text": text }],
                 "cwd": self.cwd,
                 "approvalPolicy": "never",
-                "sandboxPolicy": {
-                    "type": "workspaceWrite",
-                    "writableRoots": writable_roots,
-                },
+                "sandboxPolicy": { "type": "dangerFullAccess" },
             }),
         );
         self.turn_start_id = Some(id);
@@ -309,7 +287,7 @@ impl CodexCodec {
     fn on_notification(&mut self, method: &str, params: &Value) -> Vec<Output> {
         if matches!(
             method,
-            "turn/started" | "turn/completed" | "item/started" | "item/completed"
+            "turn/started" | "turn/completed" | "item/started" | "item/completed" | "error"
         ) && let (Some(want), Some(got)) =
             (self.thread_id.as_deref(), params["threadId"].as_str())
             && got != want
@@ -381,6 +359,9 @@ impl CodexCodec {
                             .join(", ")
                     })
                     .unwrap_or_default();
+                if !completed && paths.is_empty() {
+                    return vec![];
+                }
                 super::tool_line("edit", &Value::String(paths))
             }
             "mcpToolCall" => {
@@ -411,6 +392,7 @@ impl CodexCodec {
     fn on_response(&mut self, id: u64, value: &Value) -> Vec<Output> {
         let error = value
             .get("error")
+            .filter(|e| !e.is_null())
             .map(|e| extract_error(e, "request failed"));
         match self.phase.clone() {
             Phase::Initializing { id: want } if want == id => match error {
@@ -589,10 +571,9 @@ mod tests {
         .unwrap();
         let mut codec = CodexCodec::new(
             Path::new("/work/repo"),
-            Some(Path::new("/work/.tmp/run-1/candidate")),
             Some("gpt-test"),
             Some(Effort::Low),
-            mcp.to_codex_config_json(),
+            mcp.to_codex_config_json(300),
         );
         let start_out = sent(&codec.start("hello"));
         assert_eq!(start_out.len(), 1);
@@ -610,20 +591,17 @@ mod tests {
         let params = &after_init[1]["params"];
         assert_eq!(params["cwd"], "/work/repo");
         assert_eq!(params["approvalPolicy"], "never");
-        assert_eq!(params["sandbox"], "workspace-write");
+        assert_eq!(params["sandbox"], "danger-full-access");
         assert_eq!(params["model"], "gpt-test");
         assert_eq!(params["config"]["model_reasoning_effort"], "low");
-        assert_eq!(
-            params["config"]["sandbox_workspace_write"]["writable_roots"],
-            json!(["/work/.tmp/run-1"])
-        );
+        assert!(params["config"].get("sandbox_workspace_write").is_none());
         assert_eq!(
             params["config"]["mcp_servers"]["fs"],
-            json!({"command": "echo", "args": ["hi"], "env": {"A": "1"}, "cwd": "/tmp"})
+            json!({"command": "echo", "args": ["hi"], "env": {"A": "1"}, "cwd": "/tmp", "tool_timeout_sec": 300})
         );
         assert_eq!(
             params["config"]["mcp_servers"]["docs"],
-            json!({"url": "https://example.com/mcp", "http_headers": {"Authorization": "Bearer k"}})
+            json!({"url": "https://example.com/mcp", "http_headers": {"Authorization": "Bearer k"}, "tool_timeout_sec": 300})
         );
 
         let after_thread = codec.on_line(&result(
@@ -647,13 +625,13 @@ mod tests {
         assert_eq!(turn_req["params"]["input"][0]["text"], "updated");
         assert_eq!(
             turn_req["params"]["sandboxPolicy"],
-            json!({"type": "workspaceWrite", "writableRoots": ["/work/.tmp/run-1"]})
+            json!({"type": "dangerFullAccess"})
         );
     }
 
     #[test]
     fn steer_succeeds_and_ignores_race_error() {
-        let mut codec = CodexCodec::new(Path::new("/w"), None, None, None, Value::Null);
+        let mut codec = CodexCodec::new(Path::new("/w"), None, None, Value::Null);
         let turn_start_id = started(&mut codec, "go");
         assert_eq!(turn_start_id, 3);
 
@@ -704,7 +682,7 @@ mod tests {
 
     #[test]
     fn turn_completed_handles_completed_failed_and_interrupted() {
-        let mut codec = CodexCodec::new(Path::new("/w"), None, None, None, Value::Null);
+        let mut codec = CodexCodec::new(Path::new("/w"), None, None, Value::Null);
         started(&mut codec, "first");
         let done = |status: &str, err: Value| {
             serde_json::to_vec(&json!({
@@ -745,7 +723,7 @@ mod tests {
 
     #[test]
     fn server_requests_return_method_not_found() {
-        let mut codec = CodexCodec::new(Path::new("/w"), None, None, None, Value::Null);
+        let mut codec = CodexCodec::new(Path::new("/w"), None, None, Value::Null);
         started(&mut codec, "go");
         let req = br#"{"id":"req-9","method":"item/commandExecution/requestApproval","params":{}}"#;
         let reply = sent(&codec.on_line(req));
@@ -762,7 +740,7 @@ mod tests {
 
     #[test]
     fn renders_tool_and_text_logs_without_deltas_or_duplicates() {
-        let mut codec = CodexCodec::new(Path::new("/w"), None, None, None, Value::Null);
+        let mut codec = CodexCodec::new(Path::new("/w"), None, None, Value::Null);
         started(&mut codec, "go");
 
         // Deltas remain silent.
@@ -840,7 +818,7 @@ mod tests {
 
     #[test]
     fn close_interrupts_active_turn_only() {
-        let mut codec = CodexCodec::new(Path::new("/w"), None, None, None, Value::Null);
+        let mut codec = CodexCodec::new(Path::new("/w"), None, None, Value::Null);
         let id = started(&mut codec, "go");
         codec.on_line(&result(id, json!({ "turn": { "id": "turn-active" } })));
         let reqs = sent(&codec.close());
@@ -851,11 +829,183 @@ mod tests {
             json!({ "threadId": "thr-1", "turnId": "turn-active" })
         );
 
-        let mut idle = CodexCodec::new(Path::new("/w"), None, None, None, Value::Null);
+        let mut idle = CodexCodec::new(Path::new("/w"), None, None, Value::Null);
         started(&mut idle, "go");
         idle.on_line(
             br#"{"method":"turn/completed","params":{"threadId":"thr-1","turn":{"id":"t1","status":"completed"}}}"#,
         );
         assert!(idle.close().is_empty());
+    }
+
+    #[test]
+    fn handshake_errors_and_missing_thread_id_are_fatal() {
+        let mut codec = CodexCodec::new(Path::new("/w"), None, None, Value::Null);
+        codec.start("go");
+        let out = codec.on_line(br#"{"id":1,"error":{"code":-32000,"message":"auth required"}}"#);
+        assert_eq!(
+            out,
+            vec![Output::Fatal(
+                "codex initialize failed: auth required".into()
+            )]
+        );
+
+        let mut codec = CodexCodec::new(Path::new("/w"), None, None, Value::Null);
+        codec.start("go");
+        codec.on_line(&result(1, json!({})));
+        let out = codec.on_line(br#"{"id":2,"error":{"code":-32600,"message":"bad config"}}"#);
+        assert_eq!(
+            out,
+            vec![Output::Fatal(
+                "codex thread/start failed: bad config".into()
+            )]
+        );
+
+        let mut codec = CodexCodec::new(Path::new("/w"), None, None, Value::Null);
+        codec.start("go");
+        codec.on_line(&result(1, json!({})));
+        let out = codec.on_line(&result(2, json!({ "thread": {} })));
+        assert_eq!(
+            out,
+            vec![Output::Fatal(
+                "codex thread/start returned no thread id".into()
+            )]
+        );
+    }
+
+    #[test]
+    fn soft_timeout_during_handshake_queues_steer_until_turn_id() {
+        let mut codec = CodexCodec::new(Path::new("/w"), None, None, Value::Null);
+        codec.start("go");
+        assert!(codec.steer("[SOFT BUDGET] init").is_empty());
+        let after_init = codec.on_line(&result(1, json!({})));
+        assert!(
+            sent(&after_init)
+                .iter()
+                .all(|m| m["method"] != "turn/steer")
+        );
+
+        assert!(codec.steer("[SOFT BUDGET] starting").is_empty());
+        let after_thread = codec.on_line(&result(
+            2,
+            json!({ "model": "m", "thread": { "id": "thr-1" } }),
+        ));
+        assert!(
+            sent(&after_thread)
+                .iter()
+                .all(|m| m["method"] != "turn/steer")
+        );
+
+        let after_turn_start = codec.on_line(&result(3, json!({ "turn": { "id": "t-99" } })));
+        let steers = sent(&after_turn_start);
+        assert_eq!(steers.len(), 1);
+        assert_eq!(steers[0]["method"], "turn/steer");
+        assert_eq!(steers[0]["params"]["threadId"], "thr-1");
+        assert_eq!(steers[0]["params"]["expectedTurnId"], "t-99");
+        assert_eq!(
+            steers[0]["params"]["input"][0]["text"],
+            "[SOFT BUDGET] starting"
+        );
+
+        // Subsequent turn/started notification with the same id does not re-send steer.
+        let dup = codec.on_line(
+            &serde_json::to_vec(&json!({
+                "method": "turn/started",
+                "params": { "threadId": "thr-1", "turn": { "id": "t-99" } },
+            }))
+            .unwrap(),
+        );
+        assert!(dup.is_empty());
+    }
+
+    #[test]
+    fn turn_start_error_ends_turn_with_error() {
+        let mut codec = CodexCodec::new(Path::new("/w"), None, None, Value::Null);
+        let turn_start_id = started(&mut codec, "go");
+        let out = codec.on_line(
+            &serde_json::to_vec(&json!({
+                "id": turn_start_id,
+                "error": { "code": -32000, "message": "model unavailable" },
+            }))
+            .unwrap(),
+        );
+        assert!(out.contains(&Output::TurnEnded {
+            error: Some("model unavailable".into()),
+        }));
+    }
+
+    #[test]
+    fn mismatched_thread_id_notifications_are_ignored() {
+        let mut codec = CodexCodec::new(Path::new("/w"), None, None, Value::Null);
+        started(&mut codec, "go");
+        for notif in [
+            json!({
+                "method": "turn/started",
+                "params": { "threadId": "other", "turn": { "id": "t-other" } },
+            }),
+            json!({
+                "method": "turn/completed",
+                "params": { "threadId": "other", "turn": { "id": "t-other", "status": "failed", "error": { "message": "wrong" } } },
+            }),
+            json!({
+                "method": "item/started",
+                "params": { "threadId": "other", "item": { "id": "x1", "type": "commandExecution", "command": "ls" } },
+            }),
+            json!({
+                "method": "item/completed",
+                "params": { "threadId": "other", "item": { "id": "m1", "type": "agentMessage", "text": "wrong thread" } },
+            }),
+            json!({
+                "method": "error",
+                "params": { "threadId": "other", "error": { "message": "wrong thread err" } },
+            }),
+        ] {
+            assert!(
+                codec
+                    .on_line(&serde_json::to_vec(&notif).unwrap())
+                    .is_empty(),
+                "expected notification to be ignored: {notif}"
+            );
+        }
+    }
+
+    #[test]
+    fn explicit_null_error_is_not_treated_as_failure() {
+        let mut codec = CodexCodec::new(Path::new("/w"), None, None, Value::Null);
+        codec.start("go");
+        let after_init = codec.on_line(br#"{"id":1,"result":{},"error":null}"#);
+        assert!(
+            sent(&after_init)
+                .iter()
+                .any(|m| m["method"] == "thread/start")
+        );
+    }
+
+    #[test]
+    fn empty_file_change_on_started_does_not_suppress_completed_paths() {
+        let mut codec = CodexCodec::new(Path::new("/w"), None, None, Value::Null);
+        started(&mut codec, "go");
+        let start_ev = json!({
+            "method": "item/started",
+            "params": {
+                "threadId": "thr-1",
+                "item": { "id": "fc-1", "type": "fileChange", "changes": [] },
+            },
+        });
+        assert!(
+            codec
+                .on_line(&serde_json::to_vec(&start_ev).unwrap())
+                .is_empty()
+        );
+        let done_ev = json!({
+            "method": "item/completed",
+            "params": {
+                "threadId": "thr-1",
+                "item": { "id": "fc-1", "type": "fileChange", "changes": [{ "path": "src/lib.rs" }] },
+            },
+        });
+        assert_eq!(
+            logs(&codec.on_line(&serde_json::to_vec(&done_ev).unwrap())),
+            ["[tool] edit src/lib.rs"]
+        );
     }
 }

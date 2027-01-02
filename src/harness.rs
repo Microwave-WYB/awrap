@@ -69,6 +69,8 @@ pub struct LaunchContext<'a> {
     pub mcp: Option<&'a McpConfig>,
     /// Absolute path to `--mcp-config`, passed as `AWRAP_MCP_CONFIG` to `fixture`.
     pub mcp_config_path: Option<&'a Path>,
+    /// Run hard timeout in seconds, propagated to harnesses that configure MCP timeouts.
+    pub hard_timeout_secs: u64,
     pub host: &'a HostEnv,
 }
 
@@ -323,12 +325,12 @@ pub fn plan(harness: &HarnessConfig, ctx: &LaunchContext<'_>) -> (LaunchPlan, Co
         HarnessConfig::Codex { extra_args } => {
             let codex_mcp = ctx
                 .mcp
-                .map(McpConfig::to_codex_config_json)
+                .map(|m| m.to_codex_config_json(ctx.hard_timeout_secs))
                 .unwrap_or(serde_json::Value::Null);
             (
                 codex::plan(extra_args, ctx),
                 Codec::Codex(codex::CodexCodec::new(
-                    ctx.cwd, ctx.out, ctx.model, ctx.effort, codex_mcp,
+                    ctx.cwd, ctx.model, ctx.effort, codex_mcp,
                 )),
             )
         }
@@ -395,6 +397,7 @@ pub(crate) mod test_support {
                 pi_agent_dir: None,
                 mcp: None,
                 mcp_config_path: None,
+                hard_timeout_secs: 3600,
                 host: &self.host,
             }
         }

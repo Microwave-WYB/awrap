@@ -57,16 +57,17 @@ The raw protocol stream is written only when you pass `--events <path>`.
   `-- --no-approve --no-extensions --no-mcp`). awrap reads `sessionId` and
   `sessionFile` with `get_state`, and a turn ends at `agent_settled`.
 - `codex`: runs `codex app-server` over stdio JSON-RPC (`initialize`,
-  `initialized`, `thread/start`, `turn/start`). Sets `approvalPolicy: "never"`,
-  `sandbox: "workspace-write"`, and adds `$AWRAP_OUT`'s parent directory to
-  `writable_roots` / `writableRoots` in content mode. `thread/start.params.config`
-  carries `model_reasoning_effort` (when `--effort` is set) and `mcp_servers`
-  (when `--mcp-config` is set). The `codex` schema accepts any non-empty
-  `reasoning_effort` string; current `codex 0.180.0` models advertise
-  `low|medium|high|xhigh|max` (some also advertise `ultra` and `persistent`).
-  `--session-dir` is rejected with exit 2. Soft timeouts send `turn/steer`
-  (race errors are logged and ignored); shutdown sends `turn/interrupt` if a
-  turn is active.
+  `initialized`, `thread/start`, `turn/start`). Sets `approvalPolicy: "never"`
+  and `sandbox: "danger-full-access"` (with `sandboxPolicy: {"type": "dangerFullAccess"}`
+  on each turn), matching `pi` and `agy`; use an outer container or `bwrap`
+  wrapper when you need filesystem or network isolation.
+  `thread/start.params.config` carries `model_reasoning_effort` (when
+  `--effort` is set) and `mcp_servers` (when `--mcp-config` is set). The
+  `codex` schema accepts any non-empty `reasoning_effort` string; current
+  `codex 0.180.0` models advertise `low|medium|high|xhigh|max` (some also
+  advertise `ultra` and `persistent`). `--session-dir` is rejected with exit 2.
+  Soft timeouts send `turn/steer` (race errors are logged and ignored);
+  shutdown sends `turn/interrupt` if a turn is active.
 - `agy`: built-in ACP preset. `--effort` accepts `low|medium|high|xhigh`
   (`off|minimal|max` are rejected with exit 2; `xhigh` availability depends
   on the selected model).
@@ -127,8 +128,9 @@ When `--mcp-config` is omitted, awrap creates no temporary directory and
 passes no MCP configuration. When provided:
 
 - `codex`: passed directly via `thread/start.params.config.mcp_servers` (no
-  temporary directory; stdio entries keep `command`/`args`/`env`/`cwd` and http
-  entries map `headers` to `http_headers`).
+  temporary directory; stdio entries keep `command`/`args`/`env`/`cwd`, http
+  entries map `headers` to `http_headers`, and every entry sets
+  `"tool_timeout_sec": max(hard_timeout, 60)`).
 - `agy` / `acp`: converted to ACP `session/new.params.mcpServers` (both
   stdio and http entries).
 - `pi`: creates a temporary `--agent-dir` under `<run_dir>/pi-agent`,
