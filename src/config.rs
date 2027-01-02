@@ -54,6 +54,7 @@ impl Effort {
 pub enum HarnessKind {
     Fixture,
     Pi,
+    Codex,
     Agy,
     Acp,
     Cmd,
@@ -86,6 +87,9 @@ pub enum HarnessConfig {
     Pi {
         extra_args: Vec<String>,
     },
+    Codex {
+        extra_args: Vec<String>,
+    },
     Agy {
         extra_args: Vec<String>,
     },
@@ -106,6 +110,7 @@ impl HarnessConfig {
         match self {
             HarnessConfig::Fixture { .. } => "fixture",
             HarnessConfig::Pi { .. } => "pi",
+            HarnessConfig::Codex { .. } => "codex",
             HarnessConfig::Agy { .. } => "agy",
             HarnessConfig::Acp { .. } => "acp",
             HarnessConfig::Cmd { .. } => "cmd",

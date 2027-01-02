@@ -102,7 +102,7 @@ pub struct RunArgs {
     /// Grace period between SIGTERM and SIGKILL (default 3s).
     #[arg(long, value_parser = parse_duration, value_name = "DUR")]
     pub kill_grace: Option<Duration>,
-    /// Extra arguments after `--`: appended to `pi`/`agy`, or the full
+    /// Extra arguments after `--`: appended to `pi`/`codex`/`agy`, or the full
     /// command line for `acp`/`cmd`.
     #[arg(last = true, allow_hyphen_values = true, value_name = "ARG")]
     pub extra_args: Vec<String>,
@@ -206,7 +206,7 @@ fn resolve_harness(
         None if args.fixture_script.is_some() => HarnessKind::Fixture,
         None => {
             return Err(ConfigError::Invalid(
-                "no harness given (use --harness fixture|pi|agy|acp|cmd)".into(),
+                "no harness given (use --harness fixture|pi|codex|agy|acp|cmd)".into(),
             ));
         }
     };
@@ -270,6 +270,9 @@ fn resolve_harness(
         HarnessKind::Pi => HarnessConfig::Pi {
             extra_args: args.extra_args.clone(),
         },
+        HarnessKind::Codex => HarnessConfig::Codex {
+            extra_args: args.extra_args.clone(),
+        },
         HarnessKind::Agy => HarnessConfig::Agy {
             extra_args: args.extra_args.clone(),
         },
@@ -306,6 +309,7 @@ fn kind_name(kind: HarnessKind) -> &'static str {
     match kind {
         HarnessKind::Fixture => "fixture",
         HarnessKind::Pi => "pi",
+        HarnessKind::Codex => "codex",
         HarnessKind::Agy => "agy",
         HarnessKind::Acp => "acp",
         HarnessKind::Cmd => "cmd",
@@ -641,6 +645,25 @@ mod tests {
             }
         );
 
+        let config = res(&["--harness", "codex", "--prompt", "x"]).unwrap();
+        assert_eq!(config.harness, HarnessConfig::Codex { extra_args: vec![] });
+        let config = res(&[
+            "--harness",
+            "codex",
+            "--prompt",
+            "x",
+            "--",
+            "-c",
+            "model=gpt-test",
+        ])
+        .unwrap();
+        assert_eq!(
+            config.harness,
+            HarnessConfig::Codex {
+                extra_args: vec!["-c".into(), "model=gpt-test".into()]
+            }
+        );
+
         let config = res(&[
             "--harness",
             "acp",
@@ -709,7 +732,7 @@ mod tests {
         for good in ["low", "medium", "high", "xhigh"] {
             assert!(res(&["--harness", "agy", "--effort", good, "--prompt", "x"]).is_ok());
         }
-        for h in ["agy", "acp", "cmd", "fixture"] {
+        for h in ["codex", "agy", "acp", "cmd", "fixture"] {
             let mut argv = vec!["--harness", h, "--session-dir", "s", "--prompt", "x"];
             if h == "fixture" {
                 argv.extend(["--fixture-script", "f.sh"]);

@@ -6,6 +6,7 @@
 //! for the selected harness:
 //!
 //! - ACP (`agy` / `acp`): `session/new.params.mcpServers` array.
+//! - `codex`: `thread/start.params.config.mcp_servers` map.
 //! - `pi`: a temporary `--agent-dir` inside `<run_dir>/pi-agent` with
 //!   `auth.json` and `models.json` symlinked from the host's pi agent dir
 //!   (never `settings.json`) and a generated `mcp.json`.
@@ -116,6 +117,59 @@ impl McpConfig {
             })
             .collect();
         Value::Array(list)
+    }
+
+    /// Render entries as Codex `thread/start.params.config.mcp_servers`.
+    pub fn to_codex_config_json(&self) -> Value {
+        let mut out = Map::new();
+        for (name, server) in &self.servers {
+            let mut obj = Map::new();
+            match server {
+                McpServer::Stdio {
+                    command,
+                    args,
+                    env,
+                    cwd,
+                } => {
+                    obj.insert("command".into(), Value::String(command.clone()));
+                    if !args.is_empty() {
+                        obj.insert(
+                            "args".into(),
+                            Value::Array(args.iter().cloned().map(Value::String).collect()),
+                        );
+                    }
+                    if !env.is_empty() {
+                        obj.insert(
+                            "env".into(),
+                            Value::Object(
+                                env.iter()
+                                    .map(|(k, v)| (k.clone(), Value::String(v.clone())))
+                                    .collect(),
+                            ),
+                        );
+                    }
+                    if let Some(cwd) = cwd {
+                        obj.insert("cwd".into(), Value::String(cwd.clone()));
+                    }
+                }
+                McpServer::Http { url, headers } => {
+                    obj.insert("url".into(), Value::String(url.clone()));
+                    if !headers.is_empty() {
+                        obj.insert(
+                            "http_headers".into(),
+                            Value::Object(
+                                headers
+                                    .iter()
+                                    .map(|(k, v)| (k.clone(), Value::String(v.clone())))
+                                    .collect(),
+                            ),
+                        );
+                    }
+                }
+            }
+            out.insert(name.clone(), Value::Object(obj));
+        }
+        Value::Object(out)
     }
 
     /// Render a `pi` `mcp.json` document with `exposure: "direct"` and
@@ -422,6 +476,23 @@ mod tests {
 
         let pi_long = cfg.to_pi_mcp_json(180);
         assert_eq!(pi_long["mcpServers"]["fs"]["timeout"], 180);
+
+        let codex = cfg.to_codex_config_json();
+        assert_eq!(
+            codex,
+            json!({
+                "docs": {
+                    "url": "https://example.com/mcp",
+                    "http_headers": {"Authorization": "Bearer x"}
+                },
+                "fs": {
+                    "command": "npx",
+                    "args": ["-y", "server-fs"],
+                    "env": {"A": "1", "B": "2"},
+                    "cwd": "/tmp"
+                }
+            })
+        );
     }
 
     #[test]
