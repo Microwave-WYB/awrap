@@ -45,6 +45,7 @@ The raw protocol stream is written only when you pass `--events <path>`.
 | Harness | Default command | Session | Repair turns | Mid-turn steer |
 |---|---|---|---|---|
 | `pi` | `pi --mode rpc [EXTRA_ARGS...]` | kept; id and file in the trace | yes | yes |
+| `codex` | `codex app-server [EXTRA_ARGS...]` | kept; id and file in the trace | yes | yes |
 | `agy` | `agy acp --stdio --dangerously-skip-permissions [EXTRA_ARGS...]` | kept; id in the trace | yes | no |
 | `acp` | `<CMD...>` after `--` (any ACP stdio agent) | kept; id in the trace | yes | no |
 | `cmd` | `<CMD...>` after `--`, prompt on stdin | none | no | no |
@@ -55,6 +56,18 @@ The raw protocol stream is written only when you pass `--events <path>`.
   default; pass extra flags after `--` (for clean CI runs, use
   `-- --no-approve --no-extensions --no-mcp`). awrap reads `sessionId` and
   `sessionFile` with `get_state`, and a turn ends at `agent_settled`.
+- `codex`: runs `codex app-server` over stdio JSON-RPC (`initialize`,
+  `initialized`, `thread/start`, `turn/start`). Sets `approvalPolicy: "never"`
+  and `sandbox: "danger-full-access"` (with `sandboxPolicy: {"type": "dangerFullAccess"}`
+  on each turn), matching `pi` and `agy`; use an outer container or `bwrap`
+  wrapper when you need filesystem or network isolation.
+  `thread/start.params.config` carries `model_reasoning_effort` (when
+  `--effort` is set) and `mcp_servers` (when `--mcp-config` is set). The
+  `codex` schema accepts any non-empty `reasoning_effort` string; current
+  `codex 0.180.0` models advertise `low|medium|high|xhigh|max` (some also
+  advertise `ultra` and `persistent`). `--session-dir` is rejected with exit 2.
+  Soft timeouts send `turn/steer` (race errors are logged and ignored);
+  shutdown sends `turn/interrupt` if a turn is active.
 - `agy`: built-in ACP preset. `--effort` accepts `low|medium|high|xhigh`
   (`off|minimal|max` are rejected with exit 2; `xhigh` availability depends
   on the selected model).
@@ -67,7 +80,7 @@ The raw protocol stream is written only when you pass `--events <path>`.
 - `cmd`: runs any command after `--`. Its exit ends the only turn; a failed
   gate ends the run. `--events` produces an empty file with `cmd` because
   stdout is forwarded to stderr instead of parsed as protocol frames.
-- `AWRAP_PI_BIN` and `AWRAP_AGY_BIN` override the built-in executables.
+- `AWRAP_PI_BIN`, `AWRAP_CODEX_BIN`, and `AWRAP_AGY_BIN` override the built-in executables.
 
 ## Modes
 
@@ -114,6 +127,10 @@ attempt.
 When `--mcp-config` is omitted, awrap creates no temporary directory and
 passes no MCP configuration. When provided:
 
+- `codex`: passed directly via `thread/start.params.config.mcp_servers` (no
+  temporary directory; stdio entries keep `command`/`args`/`env`/`cwd`, http
+  entries map `headers` to `http_headers`, and every entry sets
+  `"tool_timeout_sec": max(hard_timeout, 60)`).
 - `agy` / `acp`: converted to ACP `session/new.params.mcpServers` (both
   stdio and http entries).
 - `pi`: creates a temporary `--agent-dir` under `<run_dir>/pi-agent`,
@@ -130,7 +147,7 @@ passes no MCP configuration. When provided:
 awrap run [OPTIONS] [-- <EXTRA_ARGS...>]
   --prompt <TEXT>           prompt text
   --prompt-file <PATH|->    prompt file, `-` for stdin
-  --harness <HARNESS>       fixture | pi | agy | acp | cmd
+  --harness <HARNESS>       fixture | pi | codex | agy | acp | cmd
   --fixture-script <PATH>   fixture script (or AWRAP_FIXTURE_SCRIPT)
   --model <MODEL>           model id (not cmd or fixture)
   --effort <EFFORT>         off | minimal | low | medium | high | xhigh | max
@@ -151,7 +168,7 @@ awrap run [OPTIONS] [-- <EXTRA_ARGS...>]
   --work-dir <PATH>         temporary run state (default <repo>/.tmp, else
                             $XDG_RUNTIME_DIR/awrap if 0700, else ./.tmp)
   --kill-grace <DUR>        SIGTERM to SIGKILL grace (default 3s)
-  -- <EXTRA_ARGS...>        appended to pi/agy, or full command for acp/cmd
+  -- <EXTRA_ARGS...>        appended to pi/codex/agy, or full command for acp/cmd
 ```
 
 Durations accept `ms`, `s`, `m`, `h`, or a bare number of seconds.
@@ -167,6 +184,10 @@ awrap run --harness agy --prompt-file task.md \
   --gate json 'jq -e . "$AWRAP_CANDIDATE"' \
   --gate schema 'CI=true ./check-schema "$AWRAP_CANDIDATE"' \
   --out result.json --trace trace.json
+
+awrap run --harness codex --effort low --prompt-file task.md \
+  --gate json 'jq -e . "$AWRAP_CANDIDATE"' \
+  --out result.json --trace trace.json
 ```
 
 See [examples/](examples/) for `Makefile`, `mise.toml`, `bwrap.sh`,
@@ -175,7 +196,7 @@ See [examples/](examples/) for `Makefile`, `mise.toml`, `bwrap.sh`,
 ## Budgets
 
 - `--soft-timeout`: when it passes during a turn, awrap steers the running
-  turn (`pi` and `fixture`) with a `[SOFT BUDGET]` message asking the agent
+  turn (`pi`, `codex`, and `fixture`) with a `[SOFT BUDGET]` message asking the agent
   to finish. Repair messages carry `[SOFT BUDGET]` after the soft timeout
   and when only one attempt is left.
 - `--hard-timeout`: measured from the start of the run (covering

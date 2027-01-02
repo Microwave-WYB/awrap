@@ -8,6 +8,7 @@
 
 pub mod acp;
 pub mod cmd;
+pub mod codex;
 pub mod fixture;
 pub mod pi;
 
@@ -33,6 +34,8 @@ pub const TEXT_SUMMARY_CHARS: usize = 400;
 pub struct HostEnv {
     /// Overrides the `pi` executable (`AWRAP_PI_BIN`).
     pub pi_bin: Option<OsString>,
+    /// Overrides the `codex` executable (`AWRAP_CODEX_BIN`).
+    pub codex_bin: Option<OsString>,
     /// Overrides the `agy` executable (`AWRAP_AGY_BIN`).
     pub agy_bin: Option<OsString>,
 }
@@ -42,6 +45,7 @@ impl HostEnv {
         let non_empty = |key: &str| std::env::var_os(key).filter(|v| !v.is_empty());
         Self {
             pi_bin: non_empty("AWRAP_PI_BIN"),
+            codex_bin: non_empty("AWRAP_CODEX_BIN"),
             agy_bin: non_empty("AWRAP_AGY_BIN"),
         }
     }
@@ -65,6 +69,8 @@ pub struct LaunchContext<'a> {
     pub mcp: Option<&'a McpConfig>,
     /// Absolute path to `--mcp-config`, passed as `AWRAP_MCP_CONFIG` to `fixture`.
     pub mcp_config_path: Option<&'a Path>,
+    /// Run hard timeout in seconds, propagated to harnesses that configure MCP timeouts.
+    pub hard_timeout_secs: u64,
     pub host: &'a HostEnv,
 }
 
@@ -123,6 +129,8 @@ pub enum Output {
 pub enum Codec {
     /// `pi --mode rpc` and the fixture harness.
     Pi(pi::PiCodec),
+    /// `codex app-server` stdio JSON-RPC.
+    Codex(codex::CodexCodec),
     /// `agy acp` and generic ACP stdio harnesses.
     Acp(acp::AcpCodec),
     /// A command that gets the prompt on stdin and runs one turn.
@@ -132,7 +140,7 @@ pub enum Codec {
 impl Codec {
     pub fn caps(&self) -> Caps {
         match self {
-            Codec::Pi(_) => Caps {
+            Codec::Pi(_) | Codec::Codex(_) => Caps {
                 continuable: true,
                 steerable: true,
             },
@@ -157,6 +165,7 @@ impl Codec {
     pub fn start(&mut self, prompt: &str) -> Vec<Output> {
         match self {
             Codec::Pi(codec) => codec.start(prompt),
+            Codec::Codex(codec) => codec.start(prompt),
             Codec::Acp(codec) => codec.start(prompt),
             Codec::OneShot => vec![Output::Send(prompt.as_bytes().to_vec()), Output::CloseInput],
         }
@@ -166,6 +175,7 @@ impl Codec {
     pub fn on_line(&mut self, line: &[u8]) -> Vec<Output> {
         match self {
             Codec::Pi(codec) => codec.on_line(line),
+            Codec::Codex(codec) => codec.on_line(line),
             Codec::Acp(codec) => codec.on_line(line),
             Codec::OneShot => vec![],
         }
@@ -175,6 +185,7 @@ impl Codec {
     pub fn prompt(&mut self, text: &str) -> Vec<Output> {
         match self {
             Codec::Pi(codec) => codec.prompt(text),
+            Codec::Codex(codec) => codec.prompt(text),
             Codec::Acp(codec) => codec.prompt(text),
             Codec::OneShot => vec![],
         }
@@ -184,6 +195,7 @@ impl Codec {
     pub fn steer(&mut self, text: &str) -> Vec<Output> {
         match self {
             Codec::Pi(codec) => codec.steer(text),
+            Codec::Codex(codec) => codec.steer(text),
             Codec::Acp(_) | Codec::OneShot => vec![],
         }
     }
@@ -192,6 +204,7 @@ impl Codec {
     pub fn close(&mut self) -> Vec<Output> {
         match self {
             Codec::Pi(_) | Codec::OneShot => vec![],
+            Codec::Codex(codec) => codec.close(),
             Codec::Acp(codec) => codec.close(),
         }
     }
@@ -309,6 +322,18 @@ pub fn plan(harness: &HarnessConfig, ctx: &LaunchContext<'_>) -> (LaunchPlan, Co
         HarnessConfig::Pi { extra_args } => {
             (pi::plan(extra_args, ctx), Codec::Pi(pi::PiCodec::new("pi")))
         }
+        HarnessConfig::Codex { extra_args } => {
+            let codex_mcp = ctx
+                .mcp
+                .map(|m| m.to_codex_config_json(ctx.hard_timeout_secs))
+                .unwrap_or(serde_json::Value::Null);
+            (
+                codex::plan(extra_args, ctx),
+                Codec::Codex(codex::CodexCodec::new(
+                    ctx.cwd, ctx.model, ctx.effort, codex_mcp,
+                )),
+            )
+        }
         HarnessConfig::Agy { extra_args } => (
             acp::plan_agy(extra_args, ctx),
             Codec::Acp(acp::AcpCodec::new(
@@ -372,6 +397,7 @@ pub(crate) mod test_support {
                 pi_agent_dir: None,
                 mcp: None,
                 mcp_config_path: None,
+                hard_timeout_secs: 3600,
                 host: &self.host,
             }
         }

@@ -788,6 +788,7 @@ async fn run_harness(
         pi_agent_dir: pi_agent_dir.as_deref(),
         mcp: config.mcp.as_ref().map(|m| &m.config),
         mcp_config_path: mcp_config_path.as_deref(),
+        hard_timeout_secs: config.budget.hard_timeout().as_secs(),
         host: &host,
     };
     let (plan, mut codec): (_, Codec) = harness::plan(&effective_harness, &ctx);
@@ -965,8 +966,20 @@ async fn run_harness(
     // Shut down: stop gates, end the session, stop the harness group.
     let _ = cancel_tx.send(true);
     let mut ignored = VecDeque::new();
-    apply_outputs(codec.close(), &mut stdin, &mut report.session, &mut ignored);
+    let close_outputs = codec.close();
+    let had_close = !close_outputs.is_empty();
+    apply_outputs(close_outputs, &mut stdin, &mut report.session, &mut ignored);
     drop(stdin);
+    let mut writer = writer;
+    if had_close && let Some(task) = writer.take() {
+        let abort = task.abort_handle();
+        if tokio::time::timeout(Duration::from_millis(100), task)
+            .await
+            .is_err()
+        {
+            abort.abort();
+        }
+    }
     let accepted = matches!(termination, Termination::Accepted { .. });
     let mut killed_status = None;
     if harness_running && accepted {

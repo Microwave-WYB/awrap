@@ -97,6 +97,7 @@ pub fn awrap_raw(scratch: &Scratch) -> Command {
         .env("FIXTURE_OUT", &scratch.dir)
         .env_remove("AWRAP_FIXTURE_SCRIPT")
         .env_remove("AWRAP_PI_BIN")
+        .env_remove("AWRAP_CODEX_BIN")
         .env_remove("AWRAP_AGY_BIN")
         .current_dir(&scratch.dir);
     command
