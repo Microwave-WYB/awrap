@@ -1,0 +1,22 @@
+[tools]
+rust = { version = "stable", profile = "default" }
+
+[tasks.fmt]
+description = "Check formatting"
+run = "cargo fmt --all -- --check"
+
+[tasks.clippy]
+description = "Lint with clippy, denying warnings"
+run = "cargo clippy --all-targets --locked -- -D warnings"
+
+[tasks.check]
+description = "Type-check all targets"
+run = "cargo check --all-targets --locked"
+
+[tasks.test]
+description = "Run unit and integration tests"
+run = "cargo test --locked"
+
+[tasks.build]
+description = "Build the release binary"
+run = "cargo build --release --locked"
