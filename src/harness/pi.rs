@@ -135,17 +135,46 @@ impl PiCodec {
                 value["toolName"].as_str().unwrap_or("tool"),
                 &value["args"],
             ))],
-            "message_end" => assistant_text(&value["message"])
-                .and_then(|text| text_line(&text))
-                .map(Output::Log)
-                .into_iter()
-                .collect(),
+            "message_end" => {
+                let message = &value["message"];
+                let mut out = Vec::new();
+                if message["role"] == "assistant" {
+                    match message["stopReason"].as_str() {
+                        Some("error") => {
+                            let error = message["errorMessage"]
+                                .as_str()
+                                .filter(|s| !s.trim().is_empty())
+                                .unwrap_or("assistant turn failed")
+                                .to_string();
+                            out.push(Output::Log(format!(
+                                "[{}] error: {}",
+                                self.label,
+                                super::short(&error, 200)
+                            )));
+                            self.turn_error = Some(error);
+                        }
+                        Some(reason) if reason != "pending" => {
+                            // A later completed assistant message supersedes an earlier transient error.
+                            self.turn_error = None;
+                        }
+                        _ => {}
+                    }
+                }
+                if let Some(line) = assistant_text(message).and_then(|text| text_line(&text)) {
+                    out.push(Output::Log(line));
+                }
+                out
+            }
             "auto_retry_start" => vec![Output::Log(format!(
                 "[retry] attempt {}/{} after error: {}",
                 value["attempt"],
                 value["maxAttempts"],
                 super::short(value["errorMessage"].as_str().unwrap_or("unknown"), 200)
             ))],
+            "auto_retry_end" if value["success"] == Value::Bool(true) => {
+                self.turn_error = None;
+                vec![]
+            }
             "auto_retry_end" if value["success"] == Value::Bool(false) => {
                 let error = value["finalError"]
                     .as_str()
@@ -406,6 +435,32 @@ mod tests {
 
         codec.prompt("handled");
         let out = codec.on_line(br#"{"id":"awrap-4","type":"response","command":"prompt","success":true,"data":{"disposition":"handled"}}"#);
+        assert_eq!(out, vec![Output::TurnEnded { error: None }]);
+
+        // Non-retried assistant error on message_end (e.g., expired OAuth) is preserved until agent_settled.
+        codec.prompt("oauth-fail");
+        let out = codec.on_line(
+            br#"{"type":"message_end","message":{"role":"assistant","content":[],"stopReason":"error","errorMessage":"OAuth refresh failed"}}"#,
+        );
+        assert_eq!(logs(&out), ["[pi] error: OAuth refresh failed"]);
+        let out = codec.on_line(br#"{"type":"agent_settled","aborted":false}"#);
+        assert_eq!(
+            out,
+            vec![Output::TurnEnded {
+                error: Some("OAuth refresh failed".into())
+            }]
+        );
+
+        // A transient error cleared by a subsequent successful assistant message does not fail the turn.
+        codec.prompt("recovered");
+        codec.on_line(
+            br#"{"type":"message_end","message":{"role":"assistant","content":[],"stopReason":"error","errorMessage":"transient"}}"#,
+        );
+        codec.on_line(br#"{"type":"auto_retry_end","success":true,"attempt":2}"#);
+        codec.on_line(
+            br#"{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"ok"}],"stopReason":"stop"}}"#,
+        );
+        let out = codec.on_line(br#"{"type":"agent_settled","aborted":false}"#);
         assert_eq!(out, vec![Output::TurnEnded { error: None }]);
     }
 

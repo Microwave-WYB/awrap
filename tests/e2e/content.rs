@@ -452,6 +452,26 @@ exit 0"#,
     let trace2 = read_json(&trace2);
     assert_eq!(trace2["stop_cause"]["kind"], "exec_error");
     assert_eq!(trace2["attempts"][0]["turn_error"], "529 overloaded");
+
+    let scratch3 = Scratch::new("turn-error-message-end");
+    let script3 = scratch3.script(
+        r#"await prompt || exit 9
+emit '{"type":"message_end","message":{"role":"assistant","content":[],"stopReason":"error","errorMessage":"OAuth refresh failed"}}'
+settle
+await prompt && exit 8
+exit 0"#,
+    );
+    let trace3 = scratch3.path("trace.json");
+    let outcome3 = run(
+        awrap(&scratch3, &script3, &["--trace", trace3.to_str().unwrap()]),
+        TIMEOUT,
+    );
+    assert_eq!(outcome3.code, Some(1));
+    assert!(outcome3.stdout.is_empty());
+    let trace3 = read_json(&trace3);
+    assert_eq!(trace3["stop_cause"]["kind"], "exec_error");
+    assert_eq!(trace3["attempts"].as_array().unwrap().len(), 1);
+    assert_eq!(trace3["attempts"][0]["turn_error"], "OAuth refresh failed");
 }
 
 #[test]
